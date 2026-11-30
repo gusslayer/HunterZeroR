@@ -60,13 +60,28 @@ if [[ "$NEED_BUILD" -eq 0 && -f "$BIN_SRC" ]]; then
 fi
 
 if [[ "$NEED_BUILD" -eq 1 ]]; then
-  # Cargar cargo si hace falta
-  if ! command -v cargo >/dev/null 2>&1 && [[ -f "$HOME/.cargo/env" ]]; then
-    # shellcheck source=/dev/null
-    . "$HOME/.cargo/env"
+  # Cargar cargo si hace falta (incluye instalación del usuario original bajo sudo)
+  if ! command -v cargo >/dev/null 2>&1; then
+    if [[ -f "$HOME/.cargo/env" ]]; then
+      # shellcheck source=/dev/null
+      . "$HOME/.cargo/env"
+    elif [[ -n "${SUDO_USER:-}" ]]; then
+      SUDO_HOME="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+      [[ -z "$SUDO_HOME" ]] && SUDO_HOME="/home/$SUDO_USER"
+      if [[ -f "$SUDO_HOME/.cargo/env" ]]; then
+        # shellcheck source=/dev/null
+        . "$SUDO_HOME/.cargo/env"
+      fi
+      export PATH="$SUDO_HOME/.cargo/bin:$PATH"
+    fi
   fi
   export PATH="$HOME/.cargo/bin:$PATH"
-  command -v cargo >/dev/null 2>&1 || { warn "cargo no encontrado; no se puede compilar."; exit 1; }
+  command -v cargo >/dev/null 2>&1 || {
+    warn "cargo no encontrado; no se puede compilar."
+    warn "Si Rust está instalado para otro usuario, ejecuta: sudo -E bash deploy/update.sh --force"
+    warn "O instala Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+    exit 1
+  }
 
   JOBS=1
   if [[ -r /proc/meminfo ]]; then
