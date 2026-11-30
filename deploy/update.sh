@@ -17,12 +17,20 @@ BEFORE="$(git rev-parse HEAD 2>/dev/null || echo none)"
 git pull --ff-only || warn "git pull falló; se continúa con la versión local."
 AFTER="$(git rev-parse HEAD 2>/dev/null || echo none)"
 
+FORCE_BUILD=0
+if [[ "${1:-}" == "--force" || "${1:-}" == "-f" ]]; then
+  FORCE_BUILD=1
+  log "Forzando compilación (--force)."
+fi
+
 NEED_BUILD=1
-if [[ "$BEFORE" == "$AFTER" ]]; then
-  log "Sin cambios git ($AFTER). Se verificará configuración y servicio."
+if [[ "$BEFORE" == "$AFTER" && "$FORCE_BUILD" -eq 0 ]]; then
+  log "Sin cambios git ($AFTER). Se verificará binario/configuración/servicio."
   NEED_BUILD=0
 else
-  log "Cambios detectados: $BEFORE -> $AFTER"
+  if [[ "$BEFORE" != "$AFTER" ]]; then
+    log "Cambios detectados: $BEFORE -> $AFTER"
+  fi
   log "Compilando nueva versión..."
 fi
 
@@ -40,6 +48,15 @@ SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}"
 if [[ "$NEED_BUILD" -eq 0 && ! -f "$BIN_DST" ]]; then
   log "No hay binario instalado; se forzará compilación."
   NEED_BUILD=1
+fi
+
+if [[ "$NEED_BUILD" -eq 0 && -f "$BIN_SRC" ]]; then
+  SRC_MTIME="$(stat -c %Y "$BIN_SRC" 2>/dev/null || echo 0)"
+  HEAD_MTIME="$(git log -1 --format=%ct 2>/dev/null || echo 0)"
+  if [[ "$SRC_MTIME" -lt "$HEAD_MTIME" ]]; then
+    log "Binario compilado desactualizado respecto al commit actual; se forzará compilación."
+    NEED_BUILD=1
+  fi
 fi
 
 if [[ "$NEED_BUILD" -eq 1 ]]; then
@@ -86,12 +103,18 @@ if [[ "$NEED_BUILD" -eq 1 ]]; then
     warn "No se encontró binario compilado en $BIN_SRC"
     exit 1
   fi
+fi
 
-  log "Instalando binario..."
-  $SUDO cp "$BIN_SRC" "$BIN_DST"
-  $SUDO chmod +x "$BIN_DST"
+if [[ -f "$BIN_SRC" ]]; then
+  if [[ ! -f "$BIN_DST" ]] || ! cmp -s "$BIN_SRC" "$BIN_DST"; then
+    log "Instalando binario..."
+    $SUDO cp "$BIN_SRC" "$BIN_DST"
+    $SUDO chmod +x "$BIN_DST"
+  else
+    log "Binario ya actualizado."
+  fi
 else
-  log "Omitiendo compilación; se aplicará configuración/servicio."
+  warn "No se encontró binario en $BIN_SRC; se omite instalación."
 fi
 
 # Mantener servicio systemd actualizado (útil en SD nueva o instalaciones antiguas)
