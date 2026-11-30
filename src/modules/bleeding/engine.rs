@@ -873,15 +873,21 @@ fn parse_device_name_from_info(output: &str) -> Option<String> {
 }
 
 fn resolve_unknown_device_names(devices: &mut [Device]) {
-    for device in devices.iter_mut().take(8) {
+    for device in devices.iter_mut().take(16) {
         if !is_unknown_device_name(&device.name) {
             continue;
         }
-        let Ok(output) = run_scan_command(&["bluetoothctl", "info", &device.address]) else {
-            continue;
-        };
-        if let Some(name) = parse_device_name_from_info(&output) {
-            device.name = name;
+        if let Ok(output) = run_scan_command(&["bluetoothctl", "info", &device.address]) {
+            if let Some(name) = parse_device_name_from_info(&output) {
+                device.name = name;
+                continue;
+            }
+        }
+        if let Ok(output) = run_scan_command(&["hcitool", "name", &device.address]) {
+            let name = output.lines().next().unwrap_or("").trim();
+            if !is_unknown_device_name(name) && normalize_mac(name).is_err() {
+                device.name = name.to_string();
+            }
         }
     }
 }
@@ -1141,6 +1147,7 @@ fn att_connect(address: &[u8; 6], deadline: Instant) -> Result<Fd, String> {
         .as_millis()
         .min(3000) as i32;
     let timeout = remaining.max(500);
+    let mut last_error = None;
     for address_type in [1u8, 2u8] {
         let socket_address = SockaddrL2 {
             family: AF_BLUETOOTH as u16,
@@ -1149,16 +1156,20 @@ fn att_connect(address: &[u8; 6], deadline: Instant) -> Result<Fd, String> {
             cid: ATT_CID,
             bdaddr_type: address_type,
         };
-        if let Ok(socket) = connect_socket(
+        match connect_socket(
             BTPROTO_L2CAP,
             &socket_address as *const _ as *const libc::sockaddr,
             std::mem::size_of::<SockaddrL2>() as u32,
             timeout,
         ) {
-            return Ok(socket);
+            Ok(socket) => return Ok(socket),
+            Err(error) => last_error = Some(error),
         }
     }
-    Err("conexion ATT fallo".to_string())
+    Err(format!(
+        "ATT fallo: {}",
+        last_error.unwrap_or_else(|| "sin detalle".to_string())
+    ))
 }
 
 #[cfg(unix)]
