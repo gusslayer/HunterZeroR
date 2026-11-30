@@ -413,7 +413,11 @@ fn run_scan(context: JobContext, mode: Mode) {
         return;
     }
     match result {
-        Ok(devices) => {
+        Ok(mut devices) => {
+            resolve_unknown_device_names(&mut devices);
+            if context.cancelled() {
+                return;
+            }
             let count = devices.len();
             context.set_devices(devices);
             context.set_message(format!("{count} dispositivos"));
@@ -742,37 +746,144 @@ pub fn parse_scan_output(output: &str, kind: &str) -> Vec<Device> {
     let mut devices: Vec<Device> = Vec::new();
     for raw_line in output.lines() {
         let line = raw_line.trim();
-        let (address, name) = if let Some(position) = line.find("Device ") {
+        let (address, raw_name) = if let Some(position) = line.find("Device ") {
             let rest = &line[position + 7..];
             let mut parts = rest.splitn(2, char::is_whitespace);
             let address = parts.next().unwrap_or("").trim();
-            let name = parts.next().unwrap_or("").trim();
-            (address, name)
+            let raw_name = parts.next().unwrap_or("").trim();
+            (address, raw_name)
         } else {
             let mut parts = line.splitn(2, char::is_whitespace);
             let address = parts.next().unwrap_or("").trim();
-            let name = parts.next().unwrap_or("").trim();
-            (address, name)
+            let raw_name = parts.next().unwrap_or("").trim();
+            (address, raw_name)
         };
         let Ok(address) = normalize_mac(address) else {
             continue;
         };
-        if devices.iter().any(|device| device.address == address) {
+
+        let parsed_name = parse_device_name(raw_name)
+            .filter(|name| normalize_mac(name).is_err() && !name.eq_ignore_ascii_case(&address));
+        if let Some(existing) = devices.iter_mut().find(|device| device.address == address) {
+            if is_unknown_device_name(&existing.name) {
+                if let Some(name) = parsed_name {
+                    existing.name = name;
+                }
+            }
+            continue;
+        }
+        if parsed_name.is_none() && is_device_property_line(raw_name) {
             continue;
         }
         devices.push(Device {
             address,
-            name: if name.is_empty() {
-                "DESCONOCIDO".to_string()
-            } else {
-                name.to_string()
-            },
+            name: parsed_name.unwrap_or_else(|| "DESCONOCIDO".to_string()),
             kind: kind.to_string(),
             rssi: None,
             class: None,
         });
     }
     devices
+}
+
+fn is_unknown_device_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("desconocido")
+        || trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed.eq_ignore_ascii_case("n/a")
+        || trimmed.eq_ignore_ascii_case("(unknown)")
+}
+
+fn parse_device_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value = trimmed
+        .strip_prefix("Name:")
+        .or_else(|| trimmed.strip_prefix("Alias:"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if value.is_empty() || is_unknown_device_name(value) {
+        return None;
+    }
+    let upper = value.to_ascii_uppercase();
+    if upper.starts_with("RSSI:")
+        || upper.starts_with("UUID:")
+        || upper.starts_with("TXPOWER:")
+        || upper.starts_with("MANUFACTURERDATA")
+        || upper.starts_with("SERVICEDATA")
+        || upper.starts_with("CONNECTED:")
+        || upper.starts_with("PAIRED:")
+        || upper.starts_with("TRUSTED:")
+        || upper.starts_with("BLOCKED:")
+        || upper.starts_with("LEGACYPAIRING:")
+        || upper.starts_with("MODALIAS:")
+        || upper.starts_with("ADAPTER:")
+        || upper.starts_with("SERVICESRESOLVED:")
+        || upper.starts_with("DISCOVERING:")
+        || upper.starts_with("CLASS:")
+        || upper.starts_with("ICON:")
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn is_device_property_line(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    upper.starts_with("RSSI:")
+        || upper.starts_with("UUID:")
+        || upper.starts_with("TXPOWER:")
+        || upper.starts_with("MANUFACTURERDATA")
+        || upper.starts_with("SERVICEDATA")
+        || upper.starts_with("CONNECTED:")
+        || upper.starts_with("PAIRED:")
+        || upper.starts_with("TRUSTED:")
+        || upper.starts_with("BLOCKED:")
+        || upper.starts_with("LEGACYPAIRING:")
+        || upper.starts_with("MODALIAS:")
+        || upper.starts_with("ADAPTER:")
+        || upper.starts_with("SERVICESRESOLVED:")
+        || upper.starts_with("DISCOVERING:")
+        || upper.starts_with("CLASS:")
+        || upper.starts_with("ICON:")
+}
+
+fn parse_device_name_from_info(output: &str) -> Option<String> {
+    let mut name = None;
+    let mut alias = None;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if let Some(value) = line.strip_prefix("Alias:") {
+            let value = value.trim();
+            if !is_unknown_device_name(value) {
+                alias = Some(value.to_string());
+            }
+        } else if let Some(value) = line.strip_prefix("Name:") {
+            let value = value.trim();
+            if !is_unknown_device_name(value) {
+                name = Some(value.to_string());
+            }
+        }
+    }
+    alias.or(name)
+}
+
+fn resolve_unknown_device_names(devices: &mut [Device]) {
+    for device in devices.iter_mut().take(8) {
+        if !is_unknown_device_name(&device.name) {
+            continue;
+        }
+        let Ok(output) = run_scan_command(&["bluetoothctl", "info", &device.address]) else {
+            continue;
+        };
+        if let Some(name) = parse_device_name_from_info(&output) {
+            device.name = name;
+        }
+    }
 }
 
 /// Extract GATT/SDP services from `bluetoothctl info` output.

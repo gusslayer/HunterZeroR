@@ -39,6 +39,15 @@ const GRAPH_BOTTOM: i32 = 206;
 const GRAPH_W: i32 = GRAPH_RIGHT - GRAPH_LEFT;
 const GRAPH_H: i32 = GRAPH_BOTTOM - GRAPH_TOP;
 
+const CONTOUR_LEVELS: [(i32, &str, Color); 6] = [
+    (-85, "-85", rgb(70, 130, 255)),
+    (-75, "-75", rgb(80, 220, 220)),
+    (-65, "-65", rgb(110, 220, 110)),
+    (-55, "-55", rgb(235, 220, 70)),
+    (-45, "-45", rgb(255, 160, 50)),
+    (-35, "-35", rgb(255, 90, 90)),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Discover,
@@ -530,31 +539,6 @@ impl WifiSurveyScreen {
             GRID_COLOR,
         );
 
-        // Thermal level bands and labels.
-        let levels = [
-            (-55i32, "55", thermal_level(-50).color()),
-            (-67i32, "67", thermal_level(-60).color()),
-            (-78i32, "78", thermal_level(-72).color()),
-        ];
-        for (dbm, label, color) in levels {
-            if dbm < self.v_min || dbm > self.v_max {
-                continue;
-            }
-            let y = self.dbm_to_graph_y(dbm);
-            // dotted guide
-            let mut x = GRAPH_LEFT;
-            while x < GRAPH_RIGHT {
-                canvas.fill_rect(x, y, 2, 1, GRID_COLOR);
-                x += 4;
-            }
-            // compact label box
-            let lw = 20;
-            let lx = 6;
-            let ly = (y - 4).clamp(GRAPH_TOP - 1, GRAPH_BOTTOM - 10);
-            canvas.stroke_rect(lx, ly, lw, 9, color);
-            canvas.draw_text(label, lx + 2, ly + 1, color, 1);
-        }
-
         let samples = self.visible_history();
         if samples.len() < 2 {
             let msg = if self.mode == Mode::Discover {
@@ -571,24 +555,80 @@ impl WifiSurveyScreen {
                 "TIP: ejecutar como root"
             };
             canvas.draw_text_clipped(tip, GRAPH_LEFT + 8, GRAPH_TOP + 42, 270, MUTED_COLOR, 1);
+            self.draw_contour_legend(canvas);
             return;
         }
 
         let max_x = GRAPH_W - 1;
         let n = samples.len();
-        for i in 1..n {
-            let x0 = GRAPH_LEFT + ((i - 1) as i32 * max_x) / (n as i32 - 1);
-            let x1 = GRAPH_LEFT + (i as i32 * max_x) / (n as i32 - 1);
-            let s0 = samples[i - 1];
-            let s1 = samples[i];
-            let y0 = self.dbm_to_graph_y(s0);
-            let y1 = self.dbm_to_graph_y(s1);
-            let color = thermal_level(s1).color();
-            canvas.line(x0, y0, x1, y1, color);
-            // soft fill under curve
-            let y_base = GRAPH_BOTTOM - 1;
-            let mid_y = ((y0 + y1) / 2).clamp(GRAPH_TOP, y_base);
-            canvas.vline(x1, mid_y, y_base, blend(color, BG_COLOR));
+        let x_at = |i: usize| -> i32 { GRAPH_LEFT + (i as i32 * max_x) / (n as i32 - 1) };
+
+        // Draw contour isolines from outer (weakest) to inner (strongest).
+        // Each level forms an arc above its baseline where signal >= level.
+        for (level_dbm, _, color) in CONTOUR_LEVELS {
+            if level_dbm < self.v_min || level_dbm > self.v_max {
+                continue;
+            }
+            let level_y = self.dbm_to_graph_y(level_dbm);
+            let mut prev_x = x_at(0);
+            let mut prev_s = samples[0];
+            let mut prev_y = if prev_s >= level_dbm {
+                self.dbm_to_graph_y(prev_s)
+            } else {
+                level_y
+            };
+
+            for i in 1..n {
+                let x = x_at(i);
+                let s = samples[i];
+                let y = if s >= level_dbm {
+                    self.dbm_to_graph_y(s)
+                } else {
+                    level_y
+                };
+                if prev_s >= level_dbm || s >= level_dbm {
+                    canvas.line(prev_x, prev_y, x, y, color);
+                }
+                prev_x = x;
+                prev_y = y;
+                prev_s = s;
+            }
+        }
+
+        self.draw_contour_legend(canvas);
+
+        // Mark peak (estimated AP origin) with a reticle.
+        if let Some((peak_idx, peak_dbm)) = samples
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by_key(|(_, dbm)| *dbm)
+        {
+            let px = x_at(peak_idx);
+            let py = self.dbm_to_graph_y(peak_dbm);
+            let peak_color = CONTOUR_LEVELS
+                .iter()
+                .rev()
+                .find(|(lvl, _, _)| peak_dbm >= *lvl)
+                .map(|(_, _, c)| *c)
+                .unwrap_or(TEXT_COLOR);
+            canvas.line(px - 3, py, px + 3, py, peak_color);
+            canvas.line(px, py - 3, px, py + 3, peak_color);
+            canvas.set_pixel(px, py, TEXT_COLOR);
+        }
+    }
+
+    fn draw_contour_legend(&self, canvas: &mut Canvas) {
+        let legend_y = GRAPH_TOP + 2;
+        canvas.fill_rect(GRAPH_LEFT - 1, legend_y - 1, GRAPH_W + 2, 10, PANEL_COLOR);
+        let mut legend_x = GRAPH_LEFT;
+        for (dbm, label, color) in CONTOUR_LEVELS {
+            if dbm < self.v_min || dbm > self.v_max {
+                continue;
+            }
+            canvas.fill_rect(legend_x, legend_y + 2, 8, 2, color);
+            canvas.draw_text(label, legend_x + 10, legend_y, color, 1);
+            legend_x += 46;
         }
     }
 
@@ -1219,18 +1259,6 @@ fn avg_range(history: &VecDeque<i32>, start: usize, end: usize) -> i32 {
     } else {
         (sum as f32 / count as f32).round() as i32
     }
-}
-
-fn blend(fg: Color, bg: Color) -> Color {
-    // simple 1/4 tint for under-curve fill
-    let fr = (fg >> 16) & 0xFF;
-    let fg_g = (fg >> 8) & 0xFF;
-    let fb = fg & 0xFF;
-    let br = (bg >> 16) & 0xFF;
-    let bg_g = (bg >> 8) & 0xFF;
-    let bb = bg & 0xFF;
-    let mix = |f: u32, b: u32| -> u8 { ((f + b * 3) / 4) as u8 };
-    rgb(mix(fr, br), mix(fg_g, bg_g), mix(fb, bb))
 }
 
 fn csv_escape(value: &str) -> String {

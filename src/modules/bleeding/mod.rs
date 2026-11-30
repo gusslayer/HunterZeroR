@@ -70,6 +70,7 @@ pub struct BleedingScreen {
     engine: BluetoothEngine,
     editor: MacEditor,
     target_set: bool,
+    target_name: String,
     mode: usize,
     selected: usize,
     phase: Phase,
@@ -106,6 +107,7 @@ impl BleedingScreen {
             engine: BluetoothEngine::new(),
             editor: MacEditor::new(DEFAULT_MAC),
             target_set: false,
+            target_name: String::new(),
             mode: 0,
             selected: 0,
             phase: Phase::Settings,
@@ -134,6 +136,15 @@ impl BleedingScreen {
             "GATT"
         } else {
             PROTOCOLS[self.protocol_index]
+        }
+    }
+
+    fn target_display(&self) -> String {
+        let mac = self.editor.value();
+        if self.target_name.is_empty() {
+            mac
+        } else {
+            format!("{} {}", self.target_name, mac)
         }
     }
 
@@ -266,6 +277,11 @@ impl BleedingScreen {
                     if let Some(device) = self.devices.get(self.device_view.selected) {
                         self.editor = MacEditor::new(&device.address);
                         self.target_set = true;
+                        self.target_name = if device.name.eq_ignore_ascii_case("DESCONOCIDO") {
+                            String::new()
+                        } else {
+                            device.name.clone()
+                        };
                         self.selected = 1;
                         self.result_message = "OBJETIVO SELECCIONADO".to_string();
                         self.phase = Phase::Settings;
@@ -351,11 +367,16 @@ impl BleedingScreen {
         }
         canvas.draw_text(self.mode().label(), 240, 34, ACCENT_COLOR, 1);
         let target_label = if self.target_set {
-            self.editor.value()
+            let mac = self.editor.value();
+            if self.target_name.is_empty() {
+                mac
+            } else {
+                format!("{} {}", self.target_name, mac)
+            }
         } else {
             "SIN OBJETIVO".to_string()
         };
-        canvas.draw_text_clipped(&target_label, 152, 52, 140, ACCENT_COLOR, 1);
+        canvas.draw_text_clipped(&target_label, 140, 52, 152, ACCENT_COLOR, 1);
 
         draw_frame(canvas, 10, 160, 300, 46, GRID_COLOR, Some(PANEL_COLOR));
         let state = self.engine.snapshot();
@@ -414,7 +435,7 @@ impl BleedingScreen {
             );
         }
         canvas.draw_text_clipped(
-            &format!("OBJETIVO {}", self.editor.value()),
+            &format!("OBJETIVO {}", self.target_display()),
             16,
             168,
             288,
@@ -425,7 +446,7 @@ impl BleedingScreen {
 
     fn draw_confirmation(&self, canvas: &mut Canvas) {
         let lines = [
-            format!("OBJETIVO: {}", self.editor.value()),
+            format!("OBJETIVO: {}", self.target_display()),
             format!(
                 "MODO: {}  PROTOCOLO: {}",
                 self.mode().label(),
@@ -457,7 +478,7 @@ impl BleedingScreen {
             .unwrap_or(0);
         let mut lines = vec![
             format!("{} EN CURSO  {elapsed}S", state.kind.label()),
-            format!("OBJETIVO: {}", self.editor.value()),
+            format!("OBJETIVO: {}", self.target_display()),
         ];
         lines.extend(wrap_text(&state.message, 34).into_iter().take(2));
         for (index, line) in lines.iter().enumerate() {
@@ -608,6 +629,7 @@ impl ToolScreen for BleedingScreen {
                     match result {
                         EditResult::Saved => {
                             self.target_set = true;
+                            self.target_name.clear();
                             self.phase = Phase::Settings;
                         }
                         EditResult::Cancelled => self.phase = Phase::Settings,
