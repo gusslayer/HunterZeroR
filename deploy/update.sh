@@ -123,8 +123,9 @@ fi
 if [[ -f "$BIN_SRC" ]]; then
   if [[ ! -f "$BIN_DST" ]] || ! cmp -s "$BIN_SRC" "$BIN_DST"; then
     log "Instalando binario..."
-    $SUDO cp "$BIN_SRC" "$BIN_DST"
-    $SUDO chmod +x "$BIN_DST"
+    $SUDO cp "$BIN_SRC" "${BIN_DST}.new"
+    $SUDO chmod +x "${BIN_DST}.new"
+    $SUDO mv -f "${BIN_DST}.new" "$BIN_DST"
   else
     log "Binario ya actualizado."
   fi
