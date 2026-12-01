@@ -14,20 +14,51 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::core::input::Action;
-use crate::core::plugins::MODULES;
+use crate::core::plugins::{ModuleCategory, MODULES};
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::{StatsReader, SystemStats};
 use crate::core::ui::{draw_global_footer, draw_global_header, draw_row, ScrollState};
 use crate::gfx::Canvas;
 use crate::modules::{Outcome, ToolScreen};
 use crate::theme::{
-    BG_COLOR, CONTENT_BOTTOM, CONTENT_HEIGHT, CONTENT_TOP, ERROR_COLOR, FPS, MUTED_COLOR,
-    SCREEN_HEIGHT, SCREEN_WIDTH,
+    ACCENT_COLOR, BG_COLOR, CONTENT_BOTTOM, CONTENT_HEIGHT, CONTENT_TOP, ERROR_COLOR, FPS,
+    MUTED_COLOR, SCREEN_HEIGHT, SCREEN_WIDTH,
 };
 
 const MENU_ROW_HEIGHT: i32 = 19;
-const MENU_TOP: i32 = CONTENT_TOP + 10;
+const MENU_TOP: i32 = CONTENT_TOP + 18;
 const ALERT_DURATION: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuFilter {
+    All,
+    Network,
+    System,
+}
+
+impl MenuFilter {
+    fn label(self) -> &'static str {
+        match self {
+            MenuFilter::All => "TODAS",
+            MenuFilter::Network => "REDES",
+            MenuFilter::System => "SISTEMA",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            MenuFilter::All => MenuFilter::Network,
+            MenuFilter::Network => MenuFilter::System,
+            MenuFilter::System => MenuFilter::All,
+        }
+    }
+    fn prev(self) -> Self {
+        match self {
+            MenuFilter::All => MenuFilter::System,
+            MenuFilter::Network => MenuFilter::All,
+            MenuFilter::System => MenuFilter::Network,
+        }
+    }
+}
 
 enum Screen {
     Menu,
@@ -68,8 +99,10 @@ fn run(root: &Path) -> Result<(), String> {
     let mut stats: SystemStats = stats_reader.read();
 
     let mut screen = Screen::Menu;
+    let mut menu_filter = MenuFilter::All;
     let mut menu = ScrollState::new(menu_capacity());
-    menu.update(MODULES.len(), None);
+    let mut filtered = filtered_indices(menu_filter);
+    menu.update(filtered.len(), None);
     let mut alert: Option<(String, Instant)> = None;
 
     let frame = Duration::from_nanos(1_000_000_000 / u64::from(FPS.max(1)));
@@ -95,7 +128,7 @@ fn run(root: &Path) -> Result<(), String> {
             }
 
             if matches!(screen, Screen::Menu) {
-                handle_menu(action.as_open(), &mut menu, &mut screen, root);
+                handle_menu(action, &mut menu, &mut menu_filter, &mut screen, root);
             } else {
                 let mut close_module = false;
                 let mut panic_error = None;
@@ -138,6 +171,7 @@ fn run(root: &Path) -> Result<(), String> {
                 &mut canvas,
                 &mut screen,
                 &menu,
+                menu_filter,
                 &mut processes,
                 &stats,
                 &mut alert,
@@ -186,14 +220,33 @@ fn recover_module(
     ));
 }
 
-fn handle_menu(action: Action, menu: &mut ScrollState, screen: &mut Screen, root: &Path) {
+fn handle_menu(
+    action: Action,
+    menu: &mut ScrollState,
+    menu_filter: &mut MenuFilter,
+    screen: &mut Screen,
+    root: &Path,
+) {
+    let mut filtered = filtered_indices(*menu_filter);
     match action {
         Action::Up => menu.move_by(-1),
         Action::Down => menu.move_by(1),
+        Action::Left => {
+            *menu_filter = menu_filter.prev();
+            filtered = filtered_indices(*menu_filter);
+            menu.update(filtered.len(), None);
+        }
+        Action::Right => {
+            *menu_filter = menu_filter.next();
+            filtered = filtered_indices(*menu_filter);
+            menu.update(filtered.len(), None);
+        }
         Action::Open | Action::Start => {
-            if let Some(info) = MODULES.get(menu.selected) {
-                if let Some(module) = modules::create(info.id, root) {
-                    *screen = Screen::Module(module);
+            if let Some(&real_idx) = filtered.get(menu.selected) {
+                if let Some(info) = MODULES.get(real_idx) {
+                    if let Some(module) = modules::create(info.id, root) {
+                        *screen = Screen::Module(module);
+                    }
                 }
             }
         }
@@ -205,6 +258,7 @@ fn render(
     canvas: &mut Canvas,
     screen: &mut Screen,
     menu: &ScrollState,
+    menu_filter: MenuFilter,
     processes: &mut ProcessManager,
     stats: &SystemStats,
     alert: &mut Option<(String, Instant)>,
@@ -213,7 +267,7 @@ fn render(
 
     let mut draw_panic = false;
     match screen {
-        Screen::Menu => draw_menu(canvas, menu),
+        Screen::Menu => draw_menu(canvas, menu, menu_filter),
         Screen::Module(module) => {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 module.draw(canvas, processes, stats);
@@ -233,7 +287,7 @@ fn render(
             CONTENT_HEIGHT,
             BG_COLOR,
         );
-        draw_menu(canvas, menu);
+        draw_menu(canvas, menu, menu_filter);
     }
 
     draw_alert(canvas, alert);
@@ -253,32 +307,70 @@ fn draw_alert(canvas: &mut Canvas, alert: &mut Option<(String, Instant)>) {
     canvas.draw_text_clipped(message, 16, CONTENT_BOTTOM - 14, 288, ERROR_COLOR, 1);
 }
 
-fn draw_menu(canvas: &mut Canvas, menu: &ScrollState) {
+fn draw_menu(canvas: &mut Canvas, menu: &ScrollState, filter: MenuFilter) {
+    let filtered = filtered_indices(filter);
     let capacity = menu_capacity();
     let first = menu.offset;
-    let last = (first + capacity).min(MODULES.len());
-    for (row, index) in (first..last).enumerate() {
-        let info = &MODULES[index];
-        let y = MENU_TOP + row as i32 * MENU_ROW_HEIGHT;
-        draw_row(
-            canvas,
-            10,
-            y,
-            SCREEN_WIDTH as i32 - 20,
-            MENU_ROW_HEIGHT - 2,
-            info.name,
-            info.description,
-            index == menu.selected,
-            Some(info.icon),
-        );
+    let last = (first + capacity).min(filtered.len());
+    // Draw filter label
+    canvas.draw_text_clipped(
+        &format!("GRUPO: {} (< >)", filter.label()),
+        10,
+        CONTENT_TOP + 2,
+        220,
+        ACCENT_COLOR,
+        1,
+    );
+    for (row, fidx) in (first..last).enumerate() {
+        if let Some(&real_idx) = filtered.get(fidx) {
+            let info = &MODULES[real_idx];
+            let y = MENU_TOP + row as i32 * MENU_ROW_HEIGHT;
+            draw_row(
+                canvas,
+                10,
+                y,
+                SCREEN_WIDTH as i32 - 20,
+                MENU_ROW_HEIGHT - 2,
+                info.name,
+                info.description,
+                fidx == menu.selected,
+                Some(info.icon),
+            );
+        }
+    }
+    if filtered.is_empty() {
+        canvas.draw_text_clipped("SIN MODULOS", 10, MENU_TOP + 10, 300, MUTED_COLOR, 1);
     }
     canvas.draw_text(
-        &format!("{}/{}", menu.selected + 1, MODULES.len().max(1)),
+        &format!(
+            "{}/{}",
+            menu.selected.saturating_add(1),
+            filtered.len().max(1)
+        ),
         SCREEN_WIDTH as i32 - 48,
-        CONTENT_TOP + 1,
+        CONTENT_TOP + 2,
         MUTED_COLOR,
         1,
     );
+}
+
+fn filtered_indices(filter: MenuFilter) -> Vec<usize> {
+    MODULES
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let ok = match filter {
+                MenuFilter::All => true,
+                MenuFilter::Network => m.category == ModuleCategory::Network,
+                MenuFilter::System => m.category == ModuleCategory::System,
+            };
+            if ok {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn menu_capacity() -> usize {

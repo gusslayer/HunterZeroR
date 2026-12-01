@@ -32,10 +32,10 @@ const DISCOVER_POLL_MS: u64 = 4000;
 const SURVEY_POLL_MS: u64 = 2000;
 const GRADIENT_WINDOW: usize = 5; // ~10s at the 2s survey cadence
 const SAVE_FLASH_MS: u64 = 1500;
-const GRAPH_LEFT: i32 = 34;
-const GRAPH_RIGHT: i32 = 314;
-const GRAPH_TOP: i32 = 118;
-const GRAPH_BOTTOM: i32 = 206;
+const GRAPH_LEFT: i32 = 8;
+const GRAPH_RIGHT: i32 = 312;
+const GRAPH_TOP: i32 = 116;
+const GRAPH_BOTTOM: i32 = 198;
 const GRAPH_W: i32 = GRAPH_RIGHT - GRAPH_LEFT;
 const GRAPH_H: i32 = GRAPH_BOTTOM - GRAPH_TOP;
 
@@ -539,6 +539,20 @@ impl WifiSurveyScreen {
             GRID_COLOR,
         );
 
+        // Horizontal reference lines for dB levels (classic analyzer style)
+        for (level_dbm, _label, color) in CONTOUR_LEVELS {
+            if level_dbm < self.v_min || level_dbm > self.v_max {
+                continue;
+            }
+            let y = self.dbm_to_graph_y(level_dbm);
+            // draw a dotted-ish line by stepping
+            let mut x = GRAPH_LEFT;
+            while x <= GRAPH_LEFT + GRAPH_W {
+                canvas.set_pixel(x, y, color);
+                x += 2;
+            }
+        }
+
         let samples = self.visible_history();
         if samples.len() < 2 {
             let msg = if self.mode == Mode::Discover {
@@ -548,14 +562,14 @@ impl WifiSurveyScreen {
             } else {
                 self.status_msg.as_str()
             };
-            canvas.draw_text_clipped(msg, GRAPH_LEFT + 8, GRAPH_TOP + 28, 270, MUTED_COLOR, 1);
+            canvas.draw_text_clipped(msg, GRAPH_LEFT + 4, GRAPH_TOP + 10, GRAPH_W, MUTED_COLOR, 1);
             let tip = if self.mode == Mode::Discover {
                 "START=REESCANEAR"
             } else {
                 "TIP: ejecutar como root"
             };
-            canvas.draw_text_clipped(tip, GRAPH_LEFT + 8, GRAPH_TOP + 42, 270, MUTED_COLOR, 1);
-            self.draw_contour_legend(canvas);
+            canvas.draw_text_clipped(tip, GRAPH_LEFT + 4, GRAPH_TOP + 22, GRAPH_W, MUTED_COLOR, 1);
+            self.draw_legend_below(canvas);
             return;
         }
 
@@ -563,64 +577,23 @@ impl WifiSurveyScreen {
         let n = samples.len();
         let x_at = |i: usize| -> i32 { GRAPH_LEFT + (i as i32 * max_x) / (n as i32 - 1) };
 
-        // Draw contour isolines from outer (weakest) to inner (strongest).
-        // Each level forms an arc above its baseline where signal >= level.
-        for (level_dbm, _, color) in CONTOUR_LEVELS {
-            if level_dbm < self.v_min || level_dbm > self.v_max {
-                continue;
-            }
-            let level_y = self.dbm_to_graph_y(level_dbm);
-            let mut prev_x = x_at(0);
-            let mut prev_s = samples[0];
-            let mut prev_y = if prev_s >= level_dbm {
-                self.dbm_to_graph_y(prev_s)
-            } else {
-                level_y
-            };
-
-            for i in 1..n {
-                let x = x_at(i);
-                let s = samples[i];
-                let y = if s >= level_dbm {
-                    self.dbm_to_graph_y(s)
-                } else {
-                    level_y
-                };
-                if prev_s >= level_dbm || s >= level_dbm {
-                    canvas.line(prev_x, prev_y, x, y, color);
-                }
-                prev_x = x;
-                prev_y = y;
-                prev_s = s;
-            }
+        // Draw signal trace (classic line)
+        let trace_color = rgb(120, 255, 120);
+        let mut prev_x = x_at(0);
+        let mut prev_y = self.dbm_to_graph_y(samples[0]);
+        for i in 1..n {
+            let x = x_at(i);
+            let y = self.dbm_to_graph_y(samples[i]);
+            canvas.line(prev_x, prev_y, x, y, trace_color);
+            prev_x = x;
+            prev_y = y;
         }
 
-        self.draw_contour_legend(canvas);
-
-        // Mark peak (estimated AP origin) with a reticle.
-        if let Some((peak_idx, peak_dbm)) = samples
-            .iter()
-            .copied()
-            .enumerate()
-            .max_by_key(|(_, dbm)| *dbm)
-        {
-            let px = x_at(peak_idx);
-            let py = self.dbm_to_graph_y(peak_dbm);
-            let peak_color = CONTOUR_LEVELS
-                .iter()
-                .rev()
-                .find(|(lvl, _, _)| peak_dbm >= *lvl)
-                .map(|(_, _, c)| *c)
-                .unwrap_or(TEXT_COLOR);
-            canvas.line(px - 3, py, px + 3, py, peak_color);
-            canvas.line(px, py - 3, px, py + 3, peak_color);
-            canvas.set_pixel(px, py, TEXT_COLOR);
-        }
+        self.draw_legend_below(canvas);
     }
 
-    fn draw_contour_legend(&self, canvas: &mut Canvas) {
-        let legend_y = GRAPH_TOP + 2;
-        canvas.fill_rect(GRAPH_LEFT - 1, legend_y - 1, GRAPH_W + 2, 10, PANEL_COLOR);
+    fn draw_legend_below(&self, canvas: &mut Canvas) {
+        let legend_y = GRAPH_BOTTOM + 3;
         let mut legend_x = GRAPH_LEFT;
         for (dbm, label, color) in CONTOUR_LEVELS {
             if dbm < self.v_min || dbm > self.v_max {
@@ -640,9 +613,9 @@ impl WifiSurveyScreen {
             return;
         }
         let msg = format!("SAVED #{}", self.saved_count);
-        canvas.fill_rect(232, 100, 84, 12, PANEL_COLOR);
-        canvas.stroke_rect(232, 100, 84, 12, SUCCESS_COLOR);
-        canvas.draw_text(&msg, 236, 102, SUCCESS_COLOR, 1);
+        canvas.fill_rect(GRAPH_RIGHT - 86, GRAPH_TOP - 14, 86, 12, PANEL_COLOR);
+        canvas.stroke_rect(GRAPH_RIGHT - 86, GRAPH_TOP - 14, 86, 12, SUCCESS_COLOR);
+        canvas.draw_text(&msg, GRAPH_RIGHT - 82, GRAPH_TOP - 12, SUCCESS_COLOR, 1);
     }
 }
 
