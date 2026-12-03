@@ -38,6 +38,7 @@ enum TargetType {
 #[derive(Clone, Debug)]
 struct Target {
     id: String,
+    #[allow(dead_code)]
     kind: TargetType,
     callsign: String,
     lat: f64,
@@ -45,6 +46,7 @@ struct Target {
     alt_ft: Option<i32>,
     speed_kt: Option<i32>,
     track_deg: Option<f32>,
+    #[allow(dead_code)]
     last_seen: Instant,
     trail: Vec<(f64, f64)>,
 }
@@ -187,7 +189,7 @@ impl RadarScreen {
         let y = 120.0 - dy_km * scale;
         let xi = x.round() as i32;
         let yi = y.round() as i32;
-        if xi < -20 || xi > 340 || yi < CONTENT_TOP - 20 || yi > CONTENT_BOTTOM + 20 {
+        if !(-20..=340).contains(&xi) || !(CONTENT_TOP - 20..=CONTENT_BOTTOM + 20).contains(&yi) {
             return None;
         }
         Some((xi, yi))
@@ -332,7 +334,7 @@ impl ToolScreen for RadarScreen {
 
 impl RadarScreen {
     fn draw_map(&self, canvas: &mut Canvas) {
-        let color = rgb(40, 70, 90);
+        let color = rgb(70, 130, 170);
         for poly in &self.map_polylines {
             if poly.len() < 2 {
                 continue;
@@ -349,7 +351,7 @@ impl RadarScreen {
     }
 
     fn draw_rings(&self, canvas: &mut Canvas) {
-        let ring_color = rgb(30, 30, 30);
+        let ring_color = rgb(55, 55, 55);
         let r_km = self.radius_km();
         for frac in [0.33f64, 0.66, 1.0] {
             let r_px = (90.0 * frac) as i32;
@@ -360,7 +362,7 @@ impl RadarScreen {
     }
 
     fn draw_crosshair(&self, canvas: &mut Canvas) {
-        let c = rgb(70, 70, 70);
+        let c = rgb(110, 110, 110);
         canvas.line(160 - 8, 120, 160 - 2, 120, c);
         canvas.line(160 + 2, 120, 160 + 8, 120, c);
         canvas.line(160, 120 - 8, 160, 120 - 2, c);
@@ -378,7 +380,7 @@ impl RadarScreen {
             let Some((x, y)) = self.project(t.lat, t.lon) else {
                 continue;
             };
-            if y < CONTENT_TOP || y >= CONTENT_BOTTOM {
+            if !(CONTENT_TOP..CONTENT_BOTTOM).contains(&y) {
                 continue;
             }
 
@@ -414,7 +416,7 @@ impl RadarScreen {
                     canvas.draw_text_clipped(&self.draw_buf, x + 5, y - 8, 60, TEXT_COLOR, 1);
                 }
                 if let Some(alt) = t.alt_ft {
-                    if y >= CONTENT_TOP && y < CONTENT_BOTTOM - 8 {
+                    if (CONTENT_TOP..CONTENT_BOTTOM - 8).contains(&y) {
                         self.draw_buf.clear();
                         let _ = write!(self.draw_buf, "{}ft", alt);
                         canvas.draw_text_clipped(&self.draw_buf, x + 5, y, 50, MUTED_COLOR, 1);
@@ -442,7 +444,7 @@ impl RadarScreen {
         canvas.draw_text_clipped(&self.draw_buf, 4, CONTENT_TOP + 1, 146, ACCENT_COLOR, 1);
 
         if !self.status.is_empty() && self.locked_target.is_none() {
-            canvas.draw_text_clipped(&self.status, 4, CONTENT_BOTTOM - 10, 312, MUTED_COLOR, 1);
+            canvas.draw_text_clipped(&self.status, 4, CONTENT_BOTTOM - 10, 312, ACCENT_COLOR, 1);
         }
 
         // lock-on bottom bar
@@ -483,7 +485,7 @@ impl RadarScreen {
 }
 
 fn clipped_set_pixel(canvas: &mut Canvas, x: i32, y: i32, color: Color) {
-    if y >= CONTENT_TOP && y < CONTENT_BOTTOM {
+    if (CONTENT_TOP..CONTENT_BOTTOM).contains(&y) {
         canvas.set_pixel(x, y, color);
     }
 }
@@ -543,7 +545,7 @@ fn plot_circle_points(canvas: &mut Canvas, cx: i32, cy: i32, x: i32, y: i32, col
         (cx + y, cy - x),
         (cx + x, cy - y),
     ] {
-        if py >= CONTENT_TOP && py < CONTENT_BOTTOM {
+        if (CONTENT_TOP..CONTENT_BOTTOM).contains(&py) {
             canvas.set_pixel(px, py, color);
         }
     }
@@ -553,7 +555,7 @@ fn self_draw_km_label(canvas: &mut Canvas, x: i32, y: i32, km: i32) {
     let mut buf = String::with_capacity(8);
     use std::fmt::Write as _;
     let _ = write!(buf, "{}km", km);
-    canvas.draw_text_clipped(&buf, x, y, 30, rgb(55, 55, 55), 1);
+    canvas.draw_text_clipped(&buf, x, y, 30, rgb(90, 90, 90), 1);
 }
 
 fn draw_target_icon(canvas: &mut Canvas, x: i32, y: i32, track_deg: f32, color: Color) {
@@ -573,42 +575,72 @@ fn draw_target_icon(canvas: &mut Canvas, x: i32, y: i32, track_deg: f32, color: 
 }
 
 fn fetch_adsb(lat: f64, lon: f64, dist_nm: i32) -> WorkerMsg {
-    let url = format!(
-        "https://adsb.lol/v2/lat/{:.4}/lon/{:.4}/dist/{}",
-        lat, lon, dist_nm
-    );
+    // adsb.lol and adsb.fi expose the same fields under different root keys.
+    let urls = [
+        format!("https://adsb.lol/v2/lat/{lat:.4}/lon/{lon:.4}/dist/{dist_nm}"),
+        format!("https://opendata.adsb.fi/api/v2/lat/{lat:.4}/lon/{lon:.4}/dist/{dist_nm}"),
+    ];
+    let mut last_error = String::from("adsb: sin respuesta");
+    let mut empty_result: Option<Vec<Target>> = None;
+    for url in &urls {
+        match fetch_url(url) {
+            Ok(body) => match parse_adsb(&body) {
+                Ok(targets) if targets.is_empty() => {
+                    // One feed may have no coverage; try the next before giving up.
+                    empty_result.get_or_insert(targets);
+                }
+                Ok(targets) => return WorkerMsg::Targets(targets),
+                Err(e) => last_error = format!("parse: {e}"),
+            },
+            Err(e) => last_error = e,
+        }
+    }
+    match empty_result {
+        Some(targets) => WorkerMsg::Targets(targets),
+        None => WorkerMsg::Error(last_error),
+    }
+}
+
+fn fetch_url(url: &str) -> Result<String, String> {
     let out = Command::new("curl")
         .args([
             "-sS",
             "-m",
             FETCH_TIMEOUT_SECS,
+            "-A",
+            "HunterZero/0.2",
             "-H",
             "Accept: application/json",
-            &url,
+            url,
         ])
-        .output();
-    let out = match out {
-        Ok(o) => o,
-        Err(e) => return WorkerMsg::Error(format!("curl: {e}")),
-    };
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return WorkerMsg::Error(format!(
+        return Err(format!(
             "adsb: {}",
             err.trim().chars().take(60).collect::<String>()
         ));
     }
     let body = String::from_utf8_lossy(&out.stdout);
-    match parse_adsb(&body) {
-        Ok(targets) => WorkerMsg::Targets(targets),
-        Err(e) => WorkerMsg::Error(format!("parse: {e}")),
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err("adsb: respuesta vacia".to_string());
     }
+    if !trimmed.starts_with('{') {
+        return Err(format!(
+            "adsb: {}",
+            trimmed.chars().take(60).collect::<String>()
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn parse_adsb(body: &str) -> Result<Vec<Target>, String> {
     let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
     let ac = v
         .get("ac")
+        .or_else(|| v.get("aircraft"))
         .and_then(|x| x.as_array())
         .cloned()
         .unwrap_or_default();
@@ -681,5 +713,14 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].callsign, "TEST01");
         assert_eq!(t[0].alt_ft, Some(35000));
+    }
+
+    #[test]
+    fn parse_adsb_fi_sample() {
+        let body = r#"{"now":1,"aircraft":[{"hex":"abc124","flight":"TEST02 ","lat":-25.2,"lon":-57.5,"alt_baro":10000,"gs":200.0,"track":90.0}]}"#;
+        let t = parse_adsb(body).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].callsign, "TEST02");
+        assert_eq!(t[0].alt_ft, Some(10000));
     }
 }

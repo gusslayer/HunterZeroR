@@ -43,14 +43,23 @@ static HELP: &[HelpSection] = &[
     HelpSection {
         heading: "PASSWORD",
         paragraphs: &[
-            "Up/Down cambia caracter, Left/Right mueve cursor.",
-            "A agrega caracter, START confirma, B cancela.",
+            "D-pad mueve en la matriz de caracteres.",
+            "A selecciona; Aa cambia mayus/minus; SP espacio; DEL borra; OK conecta.",
         ],
     },
 ];
 
-const PW_CHARSET: &[u8] =
-    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()-_=+[]{}.,:?/ ";
+const PW_GRID: [[&str; 8]; 8] = [
+    ["a", "b", "c", "d", "e", "f", "g", "h"],
+    ["i", "j", "k", "l", "m", "n", "o", "p"],
+    ["q", "r", "s", "t", "u", "v", "w", "x"],
+    ["y", "z", "0", "1", "2", "3", "4", "5"],
+    ["6", "7", "8", "9", ".", ",", ":", ";"],
+    ["-", "_", "=", "+", "!", "@", "#", "$"],
+    ["%", "^", "&", "*", "(", ")", "[", "]"],
+    ["{", "}", "/", "?", "Aa", "SP", "DEL", "OK"],
+];
+const PW_MAX: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -71,8 +80,9 @@ pub struct WifiConnectScreen {
     worker: Option<JoinHandle<()>>,
     selected_net: Option<WifiNet>,
     password: String,
-    pw_cursor: usize,
-    pw_char_idx: usize,
+    pw_row: usize,
+    pw_col: usize,
+    pw_uppercase: bool,
     help_scroll: ScrollState,
     started_at: Option<Instant>,
 }
@@ -89,8 +99,9 @@ impl WifiConnectScreen {
             worker: None,
             selected_net: None,
             password: String::new(),
-            pw_cursor: 0,
-            pw_char_idx: 0,
+            pw_row: 0,
+            pw_col: 0,
+            pw_uppercase: false,
             help_scroll: ScrollState::new(help_capacity()),
             started_at: None,
         };
@@ -183,8 +194,9 @@ impl ToolScreen for WifiConnectScreen {
                         } else {
                             self.selected_net = Some(net);
                             self.password.clear();
-                            self.pw_cursor = 0;
-                            self.pw_char_idx = 0;
+                            self.pw_row = 0;
+                            self.pw_col = 0;
+                            self.pw_uppercase = false;
                             self.phase = Phase::Password;
                         }
                     } else {
@@ -206,26 +218,54 @@ impl ToolScreen for WifiConnectScreen {
             },
             Phase::Password => match action {
                 Action::Up => {
-                    self.pw_char_idx = (self.pw_char_idx + PW_CHARSET.len() - 1) % PW_CHARSET.len();
+                    self.pw_row = (self.pw_row + PW_GRID.len() - 1) % PW_GRID.len();
                     Outcome::Stay
                 }
                 Action::Down => {
-                    self.pw_char_idx = (self.pw_char_idx + 1) % PW_CHARSET.len();
+                    self.pw_row = (self.pw_row + 1) % PW_GRID.len();
                     Outcome::Stay
                 }
                 Action::Left => {
-                    self.pw_cursor = self.pw_cursor.saturating_sub(1);
+                    self.pw_col = (self.pw_col + PW_GRID[0].len() - 1) % PW_GRID[0].len();
                     Outcome::Stay
                 }
                 Action::Right => {
-                    self.pw_cursor = (self.pw_cursor + 1).min(self.password.len());
+                    self.pw_col = (self.pw_col + 1) % PW_GRID[0].len();
                     Outcome::Stay
                 }
                 Action::Open => {
-                    let ch = PW_CHARSET[self.pw_char_idx] as char;
-                    if self.pw_cursor <= self.password.len() && self.password.len() < 64 {
-                        self.password.insert(self.pw_cursor, ch);
-                        self.pw_cursor += 1;
+                    let key = PW_GRID[self.pw_row][self.pw_col];
+                    match key {
+                        "DEL" => {
+                            self.password.pop();
+                        }
+                        "OK" => {
+                            if let Some(net) = self.selected_net.clone() {
+                                let pw = self.password.clone();
+                                self.start_connect(net.ssid, Some(pw));
+                            } else {
+                                self.phase = Phase::List;
+                            }
+                        }
+                        "Aa" => {
+                            self.pw_uppercase = !self.pw_uppercase;
+                        }
+                        "SP" => {
+                            if self.password.len() < PW_MAX {
+                                self.password.push(' ');
+                            }
+                        }
+                        ch => {
+                            if self.password.len() < PW_MAX {
+                                let c = ch.chars().next().unwrap_or(' ');
+                                let c = if c.is_ascii_alphabetic() && self.pw_uppercase {
+                                    c.to_ascii_uppercase()
+                                } else {
+                                    c
+                                };
+                                self.password.push(c);
+                            }
+                        }
                     }
                     Outcome::Stay
                 }
@@ -239,9 +279,8 @@ impl ToolScreen for WifiConnectScreen {
                     Outcome::Stay
                 }
                 Action::Back => {
-                    if !self.password.is_empty() && self.pw_cursor > 0 {
-                        self.pw_cursor -= 1;
-                        self.password.remove(self.pw_cursor);
+                    if !self.password.is_empty() {
+                        self.password.pop();
                     } else {
                         self.phase = Phase::List;
                     }
@@ -410,26 +449,69 @@ impl ToolScreen for WifiConnectScreen {
                     .as_ref()
                     .map(|n| n.ssid.as_str())
                     .unwrap_or("");
-                canvas.draw_text_clipped(&format!("Red: {ssid}"), 8, 50, 304, TEXT_COLOR, 1);
-                canvas.draw_text_clipped("Password:", 8, 66, 304, MUTED_COLOR, 1);
+                canvas.draw_text_clipped(&format!("Red: {ssid}"), 8, 32, 304, TEXT_COLOR, 1);
+                canvas.fill_rect(8, 44, 304, 18, PANEL_COLOR);
+                canvas.stroke_rect(8, 44, 304, 18, GRID_COLOR);
                 let mut shown = self.password.clone();
-                if shown.len() < 64 {
+                if shown.len() < PW_MAX {
                     shown.push('_');
                 }
-                canvas.draw_text_clipped(&shown, 8, 80, 304, ACCENT_COLOR, 1);
-                let cur_ch = PW_CHARSET[self.pw_char_idx] as char;
+                canvas.draw_text_clipped(&shown, 12, 49, 296, ACCENT_COLOR, 1);
+
+                let cell_w = 26i32;
+                let cell_h = 16i32;
+                let grid_x = (SCREEN_WIDTH as i32 - cell_w * 8) / 2;
+                let grid_y = 64i32;
+                let row_spacing = 17i32;
+                for (ri, row) in PW_GRID.iter().enumerate() {
+                    for (ci, key) in row.iter().enumerate() {
+                        let x = grid_x + ci as i32 * cell_w;
+                        let y = grid_y + ri as i32 * row_spacing;
+                        let active = ri == self.pw_row && ci == self.pw_col;
+                        if active {
+                            canvas.fill_rect(x, y, cell_w - 2, cell_h, ACCENT_COLOR);
+                        } else {
+                            canvas.stroke_rect(x, y, cell_w - 2, cell_h, GRID_COLOR);
+                        }
+                        let label = match *key {
+                            "DEL" => "<-",
+                            "SP" => "SP",
+                            "Aa" => "Aa",
+                            k => k,
+                        };
+                        let upper_buf;
+                        let display = if self.pw_uppercase
+                            && label.len() == 1
+                            && label
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_alphabetic())
+                        {
+                            upper_buf = label.to_ascii_uppercase();
+                            upper_buf.as_str()
+                        } else {
+                            label
+                        };
+                        let color = if active {
+                            BG_COLOR
+                        } else if matches!(*key, "DEL" | "OK" | "Aa" | "SP") {
+                            ACCENT_COLOR
+                        } else {
+                            TEXT_COLOR
+                        };
+                        let lw = display.chars().count() as i32 * 8;
+                        canvas.draw_text(display, x + (cell_w - 2 - lw) / 2, y + 4, color, 1);
+                    }
+                }
+                let mode = if self.pw_uppercase {
+                    "MAYUS:ON"
+                } else {
+                    "MAYUS:OFF"
+                };
                 canvas.draw_text_clipped(
-                    &format!("Char: [{cur_ch}]  (Up/Down cambia)"),
+                    &format!("A:sel START:conectar B:borrar [{mode}]"),
                     8,
-                    100,
-                    304,
-                    TEXT_COLOR,
-                    1,
-                );
-                canvas.draw_text_clipped(
-                    "A: agregar  START: conectar  B: borrar/cancelar",
-                    8,
-                    118,
+                    CONTENT_BOTTOM - 10,
                     304,
                     MUTED_COLOR,
                     1,
@@ -520,7 +602,7 @@ fn parse_nmcli_scan(output: &str) -> Vec<WifiNet> {
         let security = parts[3].trim().to_string();
         // nmcli SIGNAL is 0-100; convert approximate to dBm for display consistency
         let dbm = if (0..=100).contains(&signal) {
-            (signal as i32 / 2) - 100
+            (signal / 2) - 100
         } else {
             signal
         };

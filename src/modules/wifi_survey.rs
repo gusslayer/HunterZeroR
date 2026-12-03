@@ -135,6 +135,7 @@ enum WorkerMsg {
     #[allow(dead_code)]
     Link(LinkInfo),
     Scan(Vec<ScanEntry>),
+    #[allow(dead_code)]
     Error(String),
 }
 
@@ -1024,6 +1025,7 @@ fn short_error(text: &str) -> String {
 
 // ---------------- Parsing & logic ----------------
 
+#[allow(dead_code)]
 pub fn parse_iw_link(output: &str) -> LinkInfo {
     let mut info = LinkInfo::default();
     let lower = output.to_ascii_lowercase();
@@ -1068,6 +1070,7 @@ pub fn parse_iw_link(output: &str) -> LinkInfo {
     info
 }
 
+#[allow(dead_code)]
 pub fn parse_iw_scan(output: &str) -> Vec<ScanEntry> {
     let mut entries: Vec<ScanEntry> = Vec::new();
     let mut current_bssid: Option<String> = None;
@@ -1151,6 +1154,7 @@ pub fn parse_iw_scan(output: &str) -> Vec<ScanEntry> {
     entries
 }
 
+#[allow(dead_code)]
 pub fn freq_to_channel(freq_mhz: u32) -> Option<u16> {
     match freq_mhz {
         2412..=2472 => Some(((freq_mhz - 2407) / 5) as u16),
@@ -1160,6 +1164,7 @@ pub fn freq_to_channel(freq_mhz: u32) -> Option<u16> {
     }
 }
 
+#[allow(dead_code)]
 pub fn parse_proc_net_wireless(output: &str, iface: &str) -> Option<i32> {
     for raw in output.lines() {
         let line = raw.trim();

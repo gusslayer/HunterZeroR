@@ -306,8 +306,7 @@ fn last_meaningful_line(output: &str) -> Option<String> {
     output
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .next_back()
+        .rfind(|line| !line.is_empty())
         .map(|line| line.to_string())
 }
 

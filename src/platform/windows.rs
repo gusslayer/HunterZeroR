@@ -121,7 +121,7 @@ impl GdiBackend {
                 instance,
                 std::ptr::null_mut(),
             );
-            if hwnd == 0 {
+            if hwnd.is_null() {
                 return Err(format!(
                     "CreateWindowExW fallo (codigo {}).",
                     GetLastError()

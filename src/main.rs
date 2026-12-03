@@ -101,7 +101,7 @@ fn run(root: &Path) -> Result<(), String> {
     let mut screen = Screen::Menu;
     let mut menu_filter = MenuFilter::All;
     let mut menu = ScrollState::new(menu_capacity());
-    let mut filtered = filtered_indices(menu_filter);
+    let filtered = filtered_indices(menu_filter);
     menu.update(filtered.len(), None);
     let mut alert: Option<(String, Instant)> = None;
 

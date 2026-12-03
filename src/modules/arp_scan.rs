@@ -12,7 +12,7 @@ use crate::core::input::Action;
 use crate::core::logging;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::SystemStats;
-use crate::core::ui::{draw_help, draw_scroll_indicator, HelpSection, ScrollState};
+use crate::core::ui::{draw_help, draw_scroll_indicator, help_capacity, HelpSection, ScrollState};
 use crate::gfx::Canvas;
 use crate::theme::*;
 
@@ -83,6 +83,9 @@ impl ArpScanScreen {
 
     fn start_scan(&mut self) {
         self.stop_scan();
+        // Never mix results from a previous network/scan with the new one.
+        self.entries.clear();
+        self.scroll = ScrollState::new(table_capacity());
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.stop = Arc::new(AtomicBool::new(false));
@@ -142,13 +145,13 @@ impl ToolScreen for ArpScanScreen {
                     self.start_scan();
                     Outcome::Stay
                 }
-                Action::Back => Outcome::Close,
-                _ => {
-                    if action == Action::Left || action == Action::Right {
-                        // no-op
-                    }
+                Action::Right => {
+                    self.scroll = ScrollState::new(help_capacity());
+                    self.phase = Phase::Help;
                     Outcome::Stay
                 }
+                Action::Back => Outcome::Close,
+                _ => Outcome::Stay,
             },
             Phase::Help => match action {
                 Action::Up => {
@@ -319,37 +322,93 @@ fn run_arp_scan(stop: &AtomicBool) -> WorkerMsg {
         return WorkerMsg::Error("Cancelado.".into());
     }
 
-    let output = match Command::new("arp-scan").args(["--localnet", "-q"]).output() {
+    // Only real `arp-scan` output is shown. No cached/test neighbours.
+    match run_arp_scan_cmd(stop, false) {
+        Ok(entries) => WorkerMsg::Done(entries),
+        Err(err) if err.kind == ScanErrKind::Permission => {
+            if stop.load(Ordering::SeqCst) {
+                return WorkerMsg::Error("Cancelado.".into());
+            }
+            // The service runs as root; this covers manual runs without sudo.
+            match run_arp_scan_cmd(stop, true) {
+                Ok(entries) => WorkerMsg::Done(entries),
+                Err(e2) => WorkerMsg::Error(format!(
+                    "arp-scan sin permisos: {}. Ejecuta como root o con sudo.",
+                    truncate(&e2.message, 80)
+                )),
+            }
+        }
+        Err(err) => WorkerMsg::Error(err.message),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanErrKind {
+    NotFound,
+    Permission,
+    Other,
+}
+
+struct ScanErr {
+    kind: ScanErrKind,
+    message: String,
+}
+
+fn run_arp_scan_cmd(stop: &AtomicBool, use_sudo: bool) -> Result<Vec<ArpEntry>, ScanErr> {
+    if stop.load(Ordering::SeqCst) {
+        return Err(ScanErr {
+            kind: ScanErrKind::Other,
+            message: "Cancelado.".into(),
+        });
+    }
+    let output = if use_sudo {
+        Command::new("sudo")
+            .args(["-n", "arp-scan", "--localnet", "-q"])
+            .output()
+    } else {
+        Command::new("arp-scan").args(["--localnet", "-q"]).output()
+    };
+    let output = match output {
         Ok(o) => o,
         Err(e) => {
-            return WorkerMsg::Error(format!(
-                "No se pudo ejecutar arp-scan: {e}. Instala: sudo apt-get install arp-scan"
-            ));
+            return Err(ScanErr {
+                kind: ScanErrKind::NotFound,
+                message: format!("No se pudo ejecutar arp-scan: {e}"),
+            });
         }
     };
-
     if stop.load(Ordering::SeqCst) {
-        return WorkerMsg::Error("Cancelado.".into());
+        return Err(ScanErr {
+            kind: ScanErrKind::Other,
+            message: "Cancelado.".into(),
+        });
     }
-
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        let err = err.trim();
-        let msg = if err.is_empty() {
+        let err_l = err.to_ascii_lowercase();
+        let kind = if err_l.contains("permission")
+            || err_l.contains("operation not permitted")
+            || err_l.contains("must be root")
+            || err_l.contains("superuser")
+        {
+            ScanErrKind::Permission
+        } else {
+            ScanErrKind::Other
+        };
+        let msg = if err.trim().is_empty() {
             format!(
                 "arp-scan fallo (codigo {}).",
                 output.status.code().unwrap_or(-1)
             )
         } else {
-            format!("arp-scan: {}", truncate(err, 120))
+            format!("arp-scan: {}", truncate(err.trim(), 120))
         };
-        return WorkerMsg::Error(msg);
+        return Err(ScanErr { kind, message: msg });
     }
-
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut entries = parse_arp_scan(&stdout);
-    entries.sort_by(|a, b| ip_sort_key(&a.ip).cmp(&ip_sort_key(&b.ip)));
-    WorkerMsg::Done(entries)
+    entries.sort_by_key(|a| ip_sort_key(&a.ip));
+    Ok(entries)
 }
 
 fn parse_arp_scan(output: &str) -> Vec<ArpEntry> {
@@ -366,28 +425,23 @@ fn parse_arp_scan(output: &str) -> Vec<ArpEntry> {
             continue;
         }
         // Typical: 192.168.1.1\t00:11:22:33:44:55\tVendor Inc.
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() >= 2 {
-            let ip = parts[0].trim();
-            let mac = parts[1].trim();
-            if !looks_like_ipv4(ip) || !looks_like_mac(mac) {
-                continue;
-            }
-            let vendor = if parts.len() >= 3 {
-                parts[2].trim()
-            } else {
-                ""
-            };
-            entries.push(ArpEntry {
-                ip: ip.to_string(),
-                mac: mac.to_uppercase(),
-                vendor: if vendor.is_empty() {
-                    "Desconocido".to_string()
-                } else {
-                    truncate(vendor, 24).to_string()
-                },
-            });
+        // Some builds pad with spaces instead of tabs, so split on whitespace.
+        let mut parts = line.split_whitespace();
+        let Some(ip) = parts.next() else { continue };
+        let Some(mac) = parts.next() else { continue };
+        if !looks_like_ipv4(ip) || !looks_like_mac(mac) {
+            continue;
         }
+        let vendor = parts.collect::<Vec<_>>().join(" ");
+        entries.push(ArpEntry {
+            ip: ip.to_string(),
+            mac: mac.replace('-', ":").to_uppercase(),
+            vendor: if vendor.is_empty() {
+                "Desconocido".to_string()
+            } else {
+                truncate(&vendor, 24).to_string()
+            },
+        });
     }
     entries
 }
@@ -398,7 +452,8 @@ fn looks_like_ipv4(s: &str) -> bool {
 }
 
 fn looks_like_mac(s: &str) -> bool {
-    let parts: Vec<&str> = s.split(':').collect();
+    let normalized = s.replace('-', ":");
+    let parts: Vec<&str> = normalized.split(':').collect();
     parts.len() == 6
         && parts
             .iter()
@@ -417,7 +472,7 @@ fn truncate(s: &str, max: usize) -> &str {
     if s.len() <= max {
         s
     } else {
-        &s[..s.floor_char_boundary(max)]
+        &s[..FloorCharBoundary::floor_char_boundary(s, max)]
     }
 }
 
@@ -447,10 +502,13 @@ mod tests {
 Starting arp-scan 1.10.0\n\
 192.168.1.1\t11:22:33:44:55:66\tRouter Vendor\n\
 192.168.1.20\taa:bb:cc:dd:ee:01\tPhone Inc\n\
+192.168.1.30    aa-bb-cc-dd-ee-02    Space Vendor\n\
 3 packets received by filter, 0 packets dropped\n";
         let entries = parse_arp_scan(out);
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].ip, "192.168.1.1");
         assert_eq!(entries[0].mac, "11:22:33:44:55:66");
+        assert_eq!(entries[2].mac, "AA:BB:CC:DD:EE:02");
+        assert_eq!(entries[2].vendor, "Space Vendor");
     }
 }

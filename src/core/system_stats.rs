@@ -5,6 +5,7 @@
 //! (development only) `sysinfo` provides the same fields where the operating
 //! system exposes them; missing sensors are reported as `None`, never invented.
 
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,7 @@ const BLUETOOTH_REFRESH_SECONDS: u64 = 10;
 
 /// Stateful reader that keeps previous samples and periodic caches.
 pub struct StatsReader {
+    #[allow(dead_code)]
     previous_cpu: Option<(u64, u64)>,
     network_cache: Option<(String, Option<String>)>,
     network_read_at: Option<Instant>,
@@ -450,7 +452,8 @@ pub fn disk_usage_percent() -> u8 {
 
 #[cfg(windows)]
 pub fn disk_usage_percent() -> u8 {
-    use sysinfo::{DiskExt, Disks};
+    use std::path::Path;
+    use sysinfo::Disks;
     let disks = Disks::new_with_refreshed_list();
     let disk = disks
         .iter()
@@ -605,7 +608,7 @@ impl ProcessSampler {
             .iter()
             .map(|(pid, process)| ProcessRow {
                 pid: pid.as_u32(),
-                name: process.name().to_string_lossy().to_string(),
+                name: process.name().to_string(),
                 cpu_percent: process.cpu_usage(),
                 memory_percent: (process.memory() as f64 / total_memory as f64 * 100.0) as f32,
                 elapsed: format_elapsed(process.run_time()),
