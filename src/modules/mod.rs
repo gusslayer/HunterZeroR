@@ -16,6 +16,7 @@ pub mod parameterized;
 pub mod ping;
 pub mod power;
 pub mod proc_monitor;
+pub mod radar;
 pub mod system_monitor;
 pub mod update;
 pub mod wifi_connect;
@@ -60,6 +61,7 @@ pub fn create(id: &str, root: &Path) -> Option<Box<dyn ToolScreen>> {
         "ping" => Some(Box::new(ping::PingScreen::new())),
         "power" => Some(Box::new(power::PowerScreen::new())),
         "proc_monitor" => Some(Box::new(proc_monitor::ProcMonitorScreen::new())),
+        "radar" => Some(Box::new(radar::RadarScreen::new(root))),
         "system_monitor" => Some(Box::new(system_monitor::SystemMonitorScreen::new())),
         "update" => Some(Box::new(update::UpdateScreen::new(root))),
         "wifi_connect" => Some(Box::new(wifi_connect::WifiConnectScreen::new())),

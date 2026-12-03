@@ -71,6 +71,13 @@ pub const MODULES: &[ModuleInfo] = &[
         category: ModuleCategory::Network,
     },
     ModuleInfo {
+        id: "radar",
+        name: "Radar",
+        description: "Radar ADS-B tactico alrededor de Asuncion con zoom y lock-on.",
+        icon: "search",
+        category: ModuleCategory::Network,
+    },
+    ModuleInfo {
         id: "logs",
         name: "Logs",
         description: "Visor de logs de aplicacion y ultimo comando ejecutado.",

@@ -139,9 +139,16 @@ if [[ -f "$BIN_SRC" ]]; then
     $SUDO cp "$BIN_SRC" "${BIN_DST}.new"
     $SUDO chmod +x "${BIN_DST}.new"
     $SUDO mv -f "${BIN_DST}.new" "$BIN_DST"
+    if ! cmp -s "$BIN_SRC" "$BIN_DST"; then
+      warn "La verificación post-instalación falló: $BIN_DST no coincide con $BIN_SRC"
+      exit 1
+    fi
     log "Binario instalado en $BIN_DST"
   else
     log "Binario ya actualizado."
+    if [[ "$NEED_BUILD" -eq 1 ]]; then
+      warn "Se compiló, pero el binario no cambió respecto al instalado. Verifica que el commit/código esperado esté en $ROOT_DIR."
+    fi
   fi
 else
   warn "No se encontró binario en $BIN_SRC; se omite instalación. Ejecuta: sudo bash deploy/update.sh --force"
@@ -352,37 +359,38 @@ fi
 # transient unit so the update can complete cleanly.
 sync || true
 log "Actualización completa. Reiniciando servicio..."
-restart_scheduled=0
-if command -v systemd-run >/dev/null 2>&1; then
-  $SUDO systemctl reset-failed hunterzero-self-restart.service >/dev/null 2>&1 || true
-  if $SUDO systemd-run --quiet --no-block --collect --unit=hunterzero-self-restart \
-    /bin/sh -c "sleep 2; exec /bin/systemctl restart ${SERVICE_NAME}"; then
-    restart_scheduled=1
-  else
-    warn "No se pudo programar reinicio con systemd-run."
-  fi
-fi
-if [[ "$restart_scheduled" -eq 0 ]]; then
-  # Fallback: detached restart. Puede ser interrumpido si este script corre
-  # dentro del cgroup de hunterzero.service (actualización desde la UI).
-  if command -v setsid >/dev/null 2>&1; then
-    $SUDO setsid /bin/sh -c "sleep 2; exec /bin/systemctl restart ${SERVICE_NAME}" >/dev/null 2>&1 </dev/null &
-  else
-    nohup /bin/sh -c "sleep 2; exec ${SUDO:+$SUDO }/bin/systemctl restart ${SERVICE_NAME}" >/dev/null 2>&1 </dev/null &
-  fi
-  restart_scheduled=1
-  warn "Reinicio programado con fallback; si no se aplica, ejecuta: sudo systemctl restart ${SERVICE_NAME}"
-fi
 
 if [[ "${HUNTERZERO_UPDATE_GUI:-0}" != "1" ]]; then
-  log "Esperando reinicio del servicio..."
-  sleep 5
-  if $SUDO systemctl is-active --quiet "$SERVICE_NAME"; then
-    log "Servicio ${SERVICE_NAME} activo tras la actualización."
+  # SSH/manual: reinicio directo y verificación (no estamos en el cgroup del servicio).
+  if $SUDO systemctl restart "$SERVICE_NAME"; then
+    sleep 2
+    if $SUDO systemctl is-active --quiet "$SERVICE_NAME"; then
+      log "Servicio ${SERVICE_NAME} reiniciado y activo."
+    else
+      warn "El servicio ${SERVICE_NAME} no quedó activo. Revisa: sudo systemctl status ${SERVICE_NAME} --no-pager"
+      warn "Si hace falta, reinicia manualmente: sudo systemctl restart ${SERVICE_NAME}"
+    fi
   else
-    warn "El servicio ${SERVICE_NAME} no quedó activo. Revisa: sudo systemctl status ${SERVICE_NAME} --no-pager"
-    warn "Si hace falta, reinicia manualmente: sudo systemctl restart ${SERVICE_NAME}"
+    warn "No se pudo reiniciar ${SERVICE_NAME}. Ejecuta: sudo systemctl restart ${SERVICE_NAME}"
   fi
 else
+  # GUI: el script corre dentro del cgroup de hunterzero.service; usar unidad transitoria.
+  restart_scheduled=0
+  if command -v systemd-run >/dev/null 2>&1; then
+    $SUDO systemctl reset-failed hunterzero-self-restart.service >/dev/null 2>&1 || true
+    if $SUDO systemd-run --quiet --no-block --collect --unit=hunterzero-self-restart \
+      /bin/sh -c "sleep 2; exec /bin/systemctl restart ${SERVICE_NAME}"; then
+      restart_scheduled=1
+    fi
+  fi
+  if [[ "$restart_scheduled" -eq 0 ]]; then
+    if command -v setsid >/dev/null 2>&1; then
+      $SUDO setsid /bin/sh -c "sleep 2; exec /bin/systemctl restart ${SERVICE_NAME}" >/dev/null 2>&1 </dev/null &
+    else
+      nohup /bin/sh -c "sleep 2; exec ${SUDO:+$SUDO }/bin/systemctl restart ${SERVICE_NAME}" >/dev/null 2>&1 </dev/null &
+    fi
+    restart_scheduled=1
+    warn "Reinicio programado con fallback; si no se aplica, ejecuta: sudo systemctl restart ${SERVICE_NAME}"
+  fi
   log "Reinicio programado; la app se recargará al reiniciar ${SERVICE_NAME}."
 fi
