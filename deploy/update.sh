@@ -96,6 +96,18 @@ if [[ "$NEED_BUILD" -eq 1 ]]; then
     exit 1
   }
 
+  # rustup puede tener cargo instalado pero sin toolchain default (común en servicios root).
+  if command -v rustup >/dev/null 2>&1; then
+    if ! rustup show active-toolchain >/dev/null 2>&1; then
+      installed_toolchain="$(rustup toolchain list 2>/dev/null | head -n1 | awk '{print $1}')"
+      if [[ -n "$installed_toolchain" ]]; then
+        rustup default "$installed_toolchain" >/dev/null 2>&1 || true
+      else
+        rustup default stable >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+
   JOBS=1
   if [[ -r /proc/meminfo ]]; then
     MEM_KB="$(awk '/MemTotal/ {print $2}' /proc/meminfo)"

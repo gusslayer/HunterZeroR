@@ -98,8 +98,8 @@ ensure_rust() {
     export PATH="$HOME/.cargo/bin:$PATH"
   fi
 
-  if require_cmd cargo; then
-    log "Rust/Cargo detectado: $(cargo --version)"
+  if require_cmd cargo || require_cmd rustup; then
+    log "Rust/rustup detectado; verificando toolchain..."
   else
     log "Cargo no encontrado. Instalando Rust (rustup, profile minimal)..."
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -111,11 +111,16 @@ ensure_rust() {
   require_cmd cargo || die "Cargo no quedó disponible. Ejecuta: source \"$HOME/.cargo/env\""
   require_cmd rustc || die "rustc no quedó disponible tras instalar Rust."
   if require_cmd rustup; then
+    if ! rustup show active-toolchain >/dev/null 2>&1; then
+      rustup default stable >/dev/null 2>&1 || rustup toolchain install stable >/dev/null 2>&1 || true
+      rustup default stable >/dev/null 2>&1 || true
+    fi
     rustup default stable >/dev/null 2>&1 || warn "No se pudo fijar toolchain stable (continuando)."
     rustup component add rustfmt clippy >/dev/null 2>&1 ||
       warn "No se pudieron instalar rustfmt/clippy; los gates de formato/lint se omitirán."
   fi
-  log "Toolchain: $(rustc --version) / $(cargo --version)"
+  rustup show active-toolchain >/dev/null 2>&1 || warn "rustup no tiene toolchain activa; configura: rustup default stable"
+  log "Toolchain: $(rustc --version 2>/dev/null || echo rustc-no-disponible) / $(cargo --version 2>/dev/null || echo cargo-no-disponible)"
 }
 
 write_display_config() {
