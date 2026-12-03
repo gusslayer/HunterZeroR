@@ -50,6 +50,11 @@ if [[ "$NEED_BUILD" -eq 0 && ! -f "$BIN_DST" ]]; then
   NEED_BUILD=1
 fi
 
+if [[ "$NEED_BUILD" -eq 0 && ! -f "$BIN_SRC" ]]; then
+  log "No hay binario compilado en target/release; se forzará compilación."
+  NEED_BUILD=1
+fi
+
 if [[ "$NEED_BUILD" -eq 0 && -f "$BIN_SRC" ]]; then
   SRC_MTIME="$(stat -c %Y "$BIN_SRC" 2>/dev/null || echo 0)"
   HEAD_MTIME="$(git log -1 --format=%ct 2>/dev/null || echo 0)"
@@ -126,11 +131,17 @@ if [[ -f "$BIN_SRC" ]]; then
     $SUDO cp "$BIN_SRC" "${BIN_DST}.new"
     $SUDO chmod +x "${BIN_DST}.new"
     $SUDO mv -f "${BIN_DST}.new" "$BIN_DST"
+    log "Binario instalado en $BIN_DST"
   else
     log "Binario ya actualizado."
   fi
 else
-  warn "No se encontró binario en $BIN_SRC; se omite instalación."
+  warn "No se encontró binario en $BIN_SRC; se omite instalación. Ejecuta: sudo bash deploy/update.sh --force"
+fi
+
+if [[ -f "$BIN_DST" ]]; then
+  BIN_INFO="$(ls -lh "$BIN_DST" 2>/dev/null | awk '{print $5, $6, $7, $8}')"
+  log "Binario activo: $BIN_DST (${BIN_INFO:-tamano desconocido}, commit ${AFTER:-desconocido})"
 fi
 
 # Mantener servicio systemd actualizado (útil en SD nueva o instalaciones antiguas)
@@ -332,11 +343,37 @@ fi
 # service cgroup before it can finish. Schedule the restart in a detached
 # transient unit so the update can complete cleanly.
 log "Actualización completa. Reiniciando servicio..."
+restart_scheduled=0
 if command -v systemd-run >/dev/null 2>&1; then
-  $SUDO systemd-run --quiet --no-block --collect --unit=hunterzero-self-restart \
-    /bin/sh -c "sleep 2; exec /bin/systemctl restart ${SERVICE_NAME}" ||
-    warn "No se pudo programar reinicio de ${SERVICE_NAME}."
+  $SUDO systemctl reset-failed hunterzero-self-restart.service >/dev/null 2>&1 || true
+  if $SUDO systemd-run --quiet --no-block --collect --unit=hunterzero-self-restart \
+    /bin/sh -c "sleep 2; exec /bin/systemctl restart ${SERVICE_NAME}"; then
+    restart_scheduled=1
+  else
+    warn "No se pudo programar reinicio con systemd-run."
+  fi
+fi
+if [[ "$restart_scheduled" -eq 0 ]]; then
+  # Fallback: detached restart. Puede ser interrumpido si este script corre
+  # dentro del cgroup de hunterzero.service (actualización desde la UI).
+  if command -v setsid >/dev/null 2>&1; then
+    $SUDO setsid /bin/sh -c "sleep 2; exec /bin/systemctl restart ${SERVICE_NAME}" >/dev/null 2>&1 </dev/null &
+  else
+    nohup /bin/sh -c "sleep 2; exec ${SUDO:+$SUDO }/bin/systemctl restart ${SERVICE_NAME}" >/dev/null 2>&1 </dev/null &
+  fi
+  restart_scheduled=1
+  warn "Reinicio programado con fallback; si no se aplica, ejecuta: sudo systemctl restart ${SERVICE_NAME}"
+fi
+
+if [[ "${HUNTERZERO_UPDATE_GUI:-0}" != "1" ]]; then
+  log "Esperando reinicio del servicio..."
+  sleep 5
+  if $SUDO systemctl is-active --quiet "$SERVICE_NAME"; then
+    log "Servicio ${SERVICE_NAME} activo tras la actualización."
+  else
+    warn "El servicio ${SERVICE_NAME} no quedó activo. Revisa: sudo systemctl status ${SERVICE_NAME} --no-pager"
+    warn "Si hace falta, reinicia manualmente: sudo systemctl restart ${SERVICE_NAME}"
+  fi
 else
-  # Fallback: best-effort detached restart (may be killed with service cgroup).
-  nohup /bin/sh -c "sleep 2; exec /bin/systemctl restart ${SERVICE_NAME}" >/dev/null 2>&1 </dev/null &
+  log "Reinicio programado; la app se recargará al reiniciar ${SERVICE_NAME}."
 fi

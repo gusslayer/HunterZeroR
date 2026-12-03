@@ -224,7 +224,10 @@ impl ToolScreen for UpdateScreen {
                 let dots = ".".repeat((elapsed % 4) as usize);
                 canvas.draw_text(&format!("ACTUALIZANDO{dots}"), 16, 44, TEXT_COLOR, 1);
                 canvas.draw_text_clipped(
-                    &format!("{elapsed}s / 180s"),
+                    &format!(
+                        "{elapsed}s / {}s",
+                        crate::core::process_manager::UPDATE_TIMEOUT_SECONDS
+                    ),
                     250,
                     44,
                     60,

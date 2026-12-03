@@ -67,6 +67,10 @@ impl ProcessManager {
             logging::log("Se bloqueo el intento de lanzar un comando no permitido.");
             return false;
         }
+        if !(1..=MAX_COMMAND_TIMEOUT_SECONDS).contains(&timeout_seconds) {
+            self.message = "Tiempo limite fuera del rango permitido.".to_string();
+            return false;
+        }
         self.launch(
             label,
             command,
@@ -105,7 +109,7 @@ impl ProcessManager {
             self.message = "Ya hay una herramienta en ejecucion.".to_string();
             return false;
         }
-        if !(1..=MAX_COMMAND_TIMEOUT_SECONDS).contains(&timeout_seconds) {
+        if !(1..=UPDATE_TIMEOUT_SECONDS).contains(&timeout_seconds) {
             self.message = "Tiempo limite fuera del rango permitido.".to_string();
             return false;
         }
