@@ -514,6 +514,42 @@ impl WifiSurveyScreen {
         dbm_to_y_range(dbm, self.v_min, self.v_max)
     }
 
+    fn signal_color(&self, dbm: i32) -> Color {
+        let span = (self.v_max - self.v_min).max(1) as f32;
+        let t = ((dbm - self.v_min) as f32 / span).clamp(0.0, 1.0);
+        // Rojo (débil) -> amarillo -> verde -> cian -> azul (fuerte)
+        let (r, g, b) = if t < 0.25 {
+            let k = t / 0.25;
+            (
+                255.0 + (235.0 - 255.0) * k,
+                90.0 + (220.0 - 90.0) * k,
+                90.0 + (70.0 - 90.0) * k,
+            )
+        } else if t < 0.5 {
+            let k = (t - 0.25) / 0.25;
+            (
+                235.0 + (110.0 - 235.0) * k,
+                220.0,
+                70.0 + (110.0 - 70.0) * k,
+            )
+        } else if t < 0.75 {
+            let k = (t - 0.5) / 0.25;
+            (
+                110.0 + (80.0 - 110.0) * k,
+                220.0,
+                110.0 + (220.0 - 110.0) * k,
+            )
+        } else {
+            let k = (t - 0.75) / 0.25;
+            (
+                80.0 + (70.0 - 80.0) * k,
+                220.0 + (130.0 - 220.0) * k,
+                220.0 + (255.0 - 220.0) * k,
+            )
+        };
+        rgb(r.round() as u8, g.round() as u8, b.round() as u8)
+    }
+
     fn draw_graph(&self, canvas: &mut Canvas) {
         canvas.fill_rect(
             GRAPH_LEFT - 2,
@@ -530,6 +566,29 @@ impl WifiSurveyScreen {
             GRID_COLOR,
         );
 
+        // Valores intermedios del eje Y y guÃ­as suaves.
+        let mut dbm = self.v_min;
+        while dbm <= self.v_max {
+            let y = self.dbm_to_graph_y(dbm);
+            let is_edge = dbm == self.v_min || dbm == self.v_max;
+            let guide = if is_edge { GRID_COLOR } else { rgb(60, 74, 96) };
+            let mut x = GRAPH_LEFT;
+            while x <= GRAPH_LEFT + GRAPH_W {
+                canvas.set_pixel(x, y, guide);
+                x += 4;
+            }
+            let label_color = self.signal_color(dbm);
+            canvas.draw_text_clipped(
+                &format!("{dbm}"),
+                GRAPH_LEFT + 2,
+                (y - 4).clamp(GRAPH_TOP + 1, GRAPH_BOTTOM - 8),
+                28,
+                label_color,
+                1,
+            );
+            dbm += 10;
+        }
+
         let samples = self.visible_history();
         if samples.len() < 2 {
             let msg = if self.mode == Mode::Discover {
@@ -539,13 +598,27 @@ impl WifiSurveyScreen {
             } else {
                 self.status_msg.as_str()
             };
-            canvas.draw_text_clipped(msg, GRAPH_LEFT + 4, GRAPH_TOP + 10, GRAPH_W, MUTED_COLOR, 1);
+            canvas.draw_text_clipped(
+                msg,
+                GRAPH_LEFT + 36,
+                GRAPH_TOP + 10,
+                GRAPH_W - 40,
+                MUTED_COLOR,
+                1,
+            );
             let tip = if self.mode == Mode::Discover {
                 "START=REESCANEAR"
             } else {
                 "TIP: ejecutar como root"
             };
-            canvas.draw_text_clipped(tip, GRAPH_LEFT + 4, GRAPH_TOP + 22, GRAPH_W, MUTED_COLOR, 1);
+            canvas.draw_text_clipped(
+                tip,
+                GRAPH_LEFT + 36,
+                GRAPH_TOP + 22,
+                GRAPH_W - 40,
+                MUTED_COLOR,
+                1,
+            );
             return;
         }
 
@@ -553,36 +626,22 @@ impl WifiSurveyScreen {
         let n = samples.len();
         let x_at = |i: usize| -> i32 { GRAPH_LEFT + (i as i32 * max_x) / (n as i32 - 1) };
 
-        // Curva de potencia dB (única línea, fácil de leer).
-        let trace_color = rgb(120, 255, 120);
+        // Curva de potencia dB: color por nivel (rojo=débil, azul=fuerte).
         let mut prev_x = x_at(0);
         let mut prev_y = self.dbm_to_graph_y(samples[0]);
         for i in 1..n {
             let x = x_at(i);
             let y = self.dbm_to_graph_y(samples[i]);
-            canvas.line(prev_x, prev_y, x, y, trace_color);
+            let seg_dbm = ((samples[i - 1] + samples[i]) / 2).clamp(self.v_min, self.v_max);
+            canvas.line(prev_x, prev_y, x, y, self.signal_color(seg_dbm));
             prev_x = x;
             prev_y = y;
         }
-        let current_y = self.dbm_to_graph_y(*samples.last().unwrap_or(&-90));
-        canvas.fill_rect(prev_x - 1, current_y - 1, 3, 3, ACCENT_COLOR);
 
-        canvas.draw_text_clipped(
-            &format!("{}dBm", self.v_max),
-            GRAPH_LEFT + 2,
-            GRAPH_TOP + 2,
-            44,
-            MUTED_COLOR,
-            1,
-        );
-        canvas.draw_text_clipped(
-            &format!("{}dBm", self.v_min),
-            GRAPH_LEFT + 2,
-            GRAPH_BOTTOM - 10,
-            44,
-            MUTED_COLOR,
-            1,
-        );
+        let current_dbm = *samples.last().unwrap_or(&-90);
+        let current_y = self.dbm_to_graph_y(current_dbm);
+        let current_color = self.signal_color(current_dbm);
+        canvas.fill_rect(prev_x - 1, current_y - 1, 3, 3, current_color);
     }
 
     fn draw_save_flash(&self, canvas: &mut Canvas) {
@@ -837,7 +896,7 @@ fn collect_scan(sim_tick: i32, iface: &str) -> WorkerMsg {
         let _ = sim_tick;
         if iface.trim().is_empty() {
             return WorkerMsg::Error(
-                "SCAN: no se detectó interfaz Wi-Fi. Revisa adaptador/rfkill.".to_string(),
+                "SCAN: no se detectÃ³ interfaz Wi-Fi. Revisa adaptador/rfkill.".to_string(),
             );
         }
         match run_iw_scan(iface) {

@@ -13,6 +13,7 @@ Portable diagnostics UI for **GPi Case 2W + Raspberry Pi Zero W v1.1** (PiOS Lit
 
 | ID | Función |
 |---|---|
+| `arp_scan` | Escanea LAN con arp-scan y muestra IP, MAC y fabricante |
 | `bleeding` | Bluetooth LE / BR-EDR scan, enum, DeAuth acotado |
 | `logs` | Visor on-device de `logs/app.log` y `logs/commands/latest.log` |
 | `nmap` | TCP connect scan acotado con NSE opcional |
@@ -21,7 +22,8 @@ Portable diagnostics UI for **GPi Case 2W + Raspberry Pi Zero W v1.1** (PiOS Lit
 | `proc_monitor` | Lista de procesos por CPU |
 | `system_monitor` | CPU/RAM/temp/IP/Wi-Fi/batería/disco/reloj |
 | `update` | Ejecuta `deploy/update.sh` y muestra salida |
-| `wifi_survey` | Descubre SSID, selecciona uno y mide señal/heatmap en tiempo real |
+| `wifi_connect` | Escanea y conecta a redes Wi-Fi usando nmcli |
+| `wifi_survey` | Descubre SSID, selecciona uno y mide señal/curva en tiempo real |
 
 ## Assets
 
@@ -55,7 +57,7 @@ Portable diagnostics UI for **GPi Case 2W + Raspberry Pi Zero W v1.1** (PiOS Lit
     ├── core/        # input, font, logging, plugins, process_manager, state, system_stats, ui, validation
     ├── gfx.rs       # canvas 320x240
     ├── main.rs      # loop, menú, backend
-    ├── modules/     # 9 ToolScreen modules
+    ├── modules/     # 11 ToolScreen modules
     ├── platform/    # linux fbdev+evdev, windows gdi
     └── theme.rs     # colores y layout
 ```

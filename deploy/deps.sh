@@ -13,6 +13,7 @@ apt-get install -y --no-install-recommends \
   iputils-ping \
   dnsutils \
   nmap \
+  arp-scan \
   bluez \
   alsa-utils \
   iw \

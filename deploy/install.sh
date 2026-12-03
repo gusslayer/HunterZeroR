@@ -587,6 +587,7 @@ main() {
     file \
     evtest \
     nmap \
+    arp-scan \
     dnsutils \
     bluez \
     iputils-ping \

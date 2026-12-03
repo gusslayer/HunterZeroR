@@ -36,6 +36,13 @@ pub const MODULES: &[ModuleInfo] = &[
         category: ModuleCategory::Network,
     },
     ModuleInfo {
+        id: "arp_scan",
+        name: "ARP Scan",
+        description: "Escanea la LAN y muestra IP, MAC y fabricante en tabla.",
+        icon: "search",
+        category: ModuleCategory::Network,
+    },
+    ModuleInfo {
         id: "nslookup",
         name: "Nslookup",
         description: "Resolucion DNS interactiva con editor de dominios.",
@@ -53,6 +60,13 @@ pub const MODULES: &[ModuleInfo] = &[
         id: "wifi_survey",
         name: "WiFi Survey",
         description: "Analizador de cobertura Wi-Fi con gradiente, zoom y curvas de nivel.",
+        icon: "wifi",
+        category: ModuleCategory::Network,
+    },
+    ModuleInfo {
+        id: "wifi_connect",
+        name: "WiFi Connect",
+        description: "Escanea y conecta a redes Wi-Fi usando nmcli.",
         icon: "wifi",
         category: ModuleCategory::Network,
     },
