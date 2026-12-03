@@ -36,7 +36,8 @@ static HELP: &[HelpSection] = &[
         heading: "ARP SCAN",
         paragraphs: &[
             "Escanea la red LAN local y muestra IP, MAC y fabricante.",
-            "Requiere arp-scan instalado y permisos de red/root.",
+            "Usa arp-scan; si no esta instalado, usa nmap -sn. Solo datos reales de la LAN.",
+            "Requiere permisos de red/root.",
         ],
     },
     HelpSection {
@@ -322,7 +323,7 @@ fn run_arp_scan(stop: &AtomicBool) -> WorkerMsg {
         return WorkerMsg::Error("Cancelado.".into());
     }
 
-    // Only real `arp-scan` output is shown. No cached/test neighbours.
+    // Only real LAN scan output is shown. No cached/test neighbours.
     match run_arp_scan_cmd(stop, false) {
         Ok(entries) => WorkerMsg::Done(entries),
         Err(err) if err.kind == ScanErrKind::Permission => {
@@ -332,14 +333,173 @@ fn run_arp_scan(stop: &AtomicBool) -> WorkerMsg {
             // The service runs as root; this covers manual runs without sudo.
             match run_arp_scan_cmd(stop, true) {
                 Ok(entries) => WorkerMsg::Done(entries),
+                Err(e2) if e2.kind == ScanErrKind::NotFound => run_nmap_scan(stop),
                 Err(e2) => WorkerMsg::Error(format!(
                     "arp-scan sin permisos: {}. Ejecuta como root o con sudo.",
                     truncate(&e2.message, 80)
                 )),
             }
         }
+        // arp-scan is not installed on every image: nmap's ping scan also uses
+        // ARP on the local network, so the results are real hosts with MACs.
+        Err(err) if err.kind == ScanErrKind::NotFound => run_nmap_scan(stop),
         Err(err) => WorkerMsg::Error(err.message),
     }
+}
+
+fn run_nmap_scan(stop: &AtomicBool) -> WorkerMsg {
+    if stop.load(Ordering::SeqCst) {
+        return WorkerMsg::Error("Cancelado.".into());
+    }
+    let Some(cidr) = local_ipv4_cidr() else {
+        return WorkerMsg::Error(
+            "No se pudo detectar la subred LAN. Instala: sudo apt install arp-scan".into(),
+        );
+    };
+    let output = Command::new("nmap")
+        .args([
+            "-sn",
+            "-n",
+            "-T4",
+            "--max-retries",
+            "1",
+            "--host-timeout",
+            "4s",
+            &cidr,
+        ])
+        .output();
+    let output = match output {
+        Ok(o) => o,
+        Err(e) => {
+            return WorkerMsg::Error(format!(
+                "arp-scan y nmap no disponibles ({e}). Instala: sudo apt install arp-scan nmap"
+            ));
+        }
+    };
+    if stop.load(Ordering::SeqCst) {
+        return WorkerMsg::Error("Cancelado.".into());
+    }
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let msg = if err.trim().is_empty() {
+            format!(
+                "nmap fallo (codigo {}).",
+                output.status.code().unwrap_or(-1)
+            )
+        } else {
+            format!("nmap: {}", truncate(err.trim(), 100))
+        };
+        return WorkerMsg::Error(msg);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut entries = parse_nmap_sn(&stdout);
+    entries.sort_by_key(|a| ip_sort_key(&a.ip));
+    logging::event(
+        "INFO",
+        "arp_scan",
+        &format!("nmap -sn {cidr}: {} dispositivo(s)", entries.len()),
+    );
+    WorkerMsg::Done(entries)
+}
+
+/// Pick the IPv4 subnet of the interface used by the default route.
+fn local_ipv4_cidr() -> Option<String> {
+    let route = Command::new("ip")
+        .args(["route", "show", "default"])
+        .output()
+        .ok()?;
+    let route_text = String::from_utf8_lossy(&route.stdout);
+    let default_dev = route_text.lines().find_map(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words
+            .windows(2)
+            .find(|w| w[0] == "dev")
+            .map(|w| w[1].to_string())
+    });
+
+    let addrs = Command::new("ip")
+        .args(["-o", "-4", "addr", "show"])
+        .output()
+        .ok()?;
+    let addrs_text = String::from_utf8_lossy(&addrs.stdout);
+    parse_ip_addr_output(&addrs_text, default_dev.as_deref())
+}
+
+/// Parse `ip -o -4 addr show` output: `2: wlan0 inet 192.168.1.50/24 ...`.
+fn parse_ip_addr_output(text: &str, default_dev: Option<&str>) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.len() < 3 {
+            continue;
+        }
+        let iface = words[1];
+        if iface == "lo" {
+            continue;
+        }
+        let Some(cidr) = words
+            .iter()
+            .skip(2)
+            .find(|w| w.contains('/') && looks_like_ipv4_cidr(w))
+        else {
+            continue;
+        };
+        if default_dev == Some(iface) {
+            return Some((*cidr).to_string());
+        }
+        fallback.get_or_insert_with(|| (*cidr).to_string());
+    }
+    fallback
+}
+
+fn looks_like_ipv4_cidr(s: &str) -> bool {
+    let Some((ip, prefix)) = s.split_once('/') else {
+        return false;
+    };
+    looks_like_ipv4(ip) && prefix.parse::<u8>().map(|p| p <= 32).unwrap_or(false)
+}
+
+fn parse_nmap_sn(output: &str) -> Vec<ArpEntry> {
+    let mut entries = Vec::new();
+    let mut current_ip: Option<String> = None;
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Nmap scan report for ") {
+            current_ip = Some(extract_nmap_ip(rest));
+        } else if let Some(rest) = line.strip_prefix("MAC Address: ") {
+            let Some(ip) = current_ip.take() else {
+                continue;
+            };
+            let mut parts = rest.splitn(2, ' ');
+            let mac = parts.next().unwrap_or("").trim();
+            if !looks_like_ipv4(&ip) || !looks_like_mac(mac) {
+                continue;
+            }
+            let vendor = parts
+                .next()
+                .map(|v| v.trim().trim_start_matches('(').trim_end_matches(')'))
+                .unwrap_or("");
+            entries.push(ArpEntry {
+                ip,
+                mac: mac.replace('-', ":").to_uppercase(),
+                vendor: if vendor.is_empty() {
+                    "Desconocido".to_string()
+                } else {
+                    truncate(vendor, 24).to_string()
+                },
+            });
+        }
+    }
+    entries
+}
+
+fn extract_nmap_ip(report: &str) -> String {
+    if let (Some(open), Some(close)) = (report.rfind('('), report.rfind(')')) {
+        if close > open {
+            return report[open + 1..close].to_string();
+        }
+    }
+    report.split_whitespace().last().unwrap_or("").to_string()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -510,5 +670,51 @@ Starting arp-scan 1.10.0\n\
         assert_eq!(entries[0].mac, "11:22:33:44:55:66");
         assert_eq!(entries[2].mac, "AA:BB:CC:DD:EE:02");
         assert_eq!(entries[2].vendor, "Space Vendor");
+    }
+
+    #[test]
+    fn parses_nmap_ping_scan_with_macs() {
+        let out = "Starting Nmap 7.94 ( https://nmap.org )\n\
+Nmap scan report for 192.168.1.1\n\
+Host is up (0.0020s latency).\n\
+MAC Address: 11:22:33:44:55:66 (Router Vendor)\n\
+Nmap scan report for 192.168.1.20\n\
+Host is up (0.010s latency).\n\
+MAC Address: AA:BB:CC:DD:EE:01 (Phone Inc)\n\
+Nmap scan report for 192.168.1.99\n\
+Host is up.\n\
+Nmap done: 256 IP addresses (3 hosts up) scanned in 2.10 seconds\n";
+        let entries = parse_nmap_sn(out);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].ip, "192.168.1.1");
+        assert_eq!(entries[1].vendor, "Phone Inc");
+    }
+
+    #[test]
+    fn accepts_named_nmap_reports_and_cidr() {
+        assert_eq!(extract_nmap_ip("router.lan (192.168.1.1)"), "192.168.1.1");
+        assert_eq!(extract_nmap_ip("192.168.1.7"), "192.168.1.7");
+        assert!(looks_like_ipv4_cidr("192.168.1.50/24"));
+        assert!(!looks_like_ipv4_cidr("192.168.1.50/33"));
+        assert!(!looks_like_ipv4_cidr("not-an-ip/24"));
+    }
+
+    #[test]
+    fn picks_default_route_subnet() {
+        let out = "1: lo    inet 127.0.0.1/8 scope host lo\n\
+2: wlan0    inet 192.168.1.50/24 brd 192.168.1.255 scope global wlan0\n\
+3: usb0    inet 10.0.0.2/24 brd 10.0.0.255 scope global usb0\n";
+        assert_eq!(
+            parse_ip_addr_output(out, Some("wlan0")),
+            Some("192.168.1.50/24".to_string())
+        );
+        assert_eq!(
+            parse_ip_addr_output(out, Some("usb0")),
+            Some("10.0.0.2/24".to_string())
+        );
+        assert_eq!(
+            parse_ip_addr_output(out, None),
+            Some("192.168.1.50/24".to_string())
+        );
     }
 }

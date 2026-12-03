@@ -11,6 +11,9 @@ trap 'rc=$?; warn "Actualización falló (línea ${BASH_LINENO[0]:-?}, rc=$rc). 
 for cmd in iw rfkill bluetoothctl aplay; do
   command -v "$cmd" >/dev/null 2>&1 || warn "Falta comando runtime: $cmd (ejecuta: sudo bash deploy/deps.sh)"
 done
+for cmd in arp-scan nmap curl; do
+  command -v "$cmd" >/dev/null 2>&1 || warn "Falta comando de red: $cmd (se intentará instalar durante la actualización)"
+done
 
 log "Actualizando repositorio..."
 git config --global --add safe.directory "$ROOT_DIR" 2>/dev/null || true
@@ -40,6 +43,16 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
 else
   SUDO="sudo"
 fi
+
+# arp-scan/Nmap are used by the LAN scanner; install them if an older image
+# did not have them so the module never fails with "No such file or directory".
+for cmd in arp-scan nmap curl; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    log "Instalando dependencia de red faltante: $cmd"
+    $SUDO apt-get install -y --no-install-recommends "$cmd" >/dev/null 2>&1 ||
+      warn "No se pudo instalar $cmd; el escaneo LAN usará el método alternativo."
+  fi
+done
 
 BIN_SRC="$ROOT_DIR/target/release/hunterzero-rust"
 BIN_DST="/usr/local/bin/hunterzero-rust"

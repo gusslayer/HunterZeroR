@@ -192,6 +192,7 @@ impl ToolScreen for WifiConnectScreen {
                             self.selected_net = Some(net.clone());
                             self.start_connect(net.ssid, None);
                         } else {
+                            self.status = format!("Red: {}", net.ssid);
                             self.selected_net = Some(net);
                             self.password.clear();
                             self.pw_row = 0;
@@ -444,19 +445,13 @@ impl ToolScreen for WifiConnectScreen {
                 );
             }
             Phase::Password => {
-                let ssid = self
-                    .selected_net
-                    .as_ref()
-                    .map(|n| n.ssid.as_str())
-                    .unwrap_or("");
-                canvas.draw_text_clipped(&format!("Red: {ssid}"), 8, 32, 304, TEXT_COLOR, 1);
-                canvas.fill_rect(8, 44, 304, 18, PANEL_COLOR);
-                canvas.stroke_rect(8, 44, 304, 18, GRID_COLOR);
+                canvas.fill_rect(8, 40, 304, 18, PANEL_COLOR);
+                canvas.stroke_rect(8, 40, 304, 18, GRID_COLOR);
                 let mut shown = self.password.clone();
                 if shown.len() < PW_MAX {
                     shown.push('_');
                 }
-                canvas.draw_text_clipped(&shown, 12, 49, 296, ACCENT_COLOR, 1);
+                canvas.draw_text_clipped(&shown, 12, 45, 296, ACCENT_COLOR, 1);
 
                 let cell_w = 26i32;
                 let cell_h = 16i32;

@@ -93,6 +93,7 @@ pub struct NmapScreen {
     option_cursor: usize,
     option_scroll: ScrollState,
     help_scroll: ScrollState,
+    result_scroll: ScrollState,
 }
 
 impl NmapScreen {
@@ -106,6 +107,7 @@ impl NmapScreen {
             option_cursor: 0,
             option_scroll: ScrollState::new(options_capacity()),
             help_scroll: ScrollState::new(help_capacity()),
+            result_scroll: ScrollState::new(result_capacity()),
         }
     }
 
@@ -150,6 +152,7 @@ impl NmapScreen {
         };
         let label = format!("Nmap {}", address);
         if processes.start_command(&label, &command, MAX_COMMAND_TIMEOUT_SECONDS) {
+            self.result_scroll = ScrollState::new(result_capacity());
             self.phase = Phase::Running;
         } else {
             self.phase = Phase::Result;
@@ -316,10 +319,9 @@ impl NmapScreen {
         canvas.draw_text("OPCIONES NMAP (A=toggle)", 12, 34, ACCENT_COLOR, 1);
 
         let list_top = 48i32;
-        let row_h = 20i32;
+        let row_h = 18i32;
         let cap = options_capacity();
-        self.option_scroll
-            .update(NMAP_OPTIONS.len(), Some(self.option_cursor));
+        self.option_scroll.update(NMAP_OPTIONS.len(), Some(cap));
 
         for (row, idx) in (self.option_scroll.first()..self.option_scroll.last()).enumerate() {
             let opt = &NMAP_OPTIONS[idx];
@@ -377,7 +379,11 @@ impl NmapScreen {
 }
 
 fn options_capacity() -> usize {
-    ((CONTENT_BOTTOM - 12 - 48) / 20).max(1) as usize
+    ((CONTENT_BOTTOM - 12 - 48) / 18).max(1) as usize
+}
+
+fn result_capacity() -> usize {
+    ((CONTENT_BOTTOM - 11 - 54) / 14).max(1) as usize
 }
 
 impl Default for NmapScreen {
@@ -422,6 +428,14 @@ impl ToolScreen for NmapScreen {
                 Outcome::Stay
             }
             Phase::Result => match action {
+                Action::Up => {
+                    self.result_scroll.move_by(-1);
+                    Outcome::Stay
+                }
+                Action::Down => {
+                    self.result_scroll.move_by(1);
+                    Outcome::Stay
+                }
                 Action::Open | Action::Start => {
                     self.phase = Phase::Settings;
                     Outcome::Stay
@@ -451,6 +465,9 @@ impl ToolScreen for NmapScreen {
     fn sync(&mut self, processes: &mut ProcessManager) {
         if self.phase == Phase::Running && !processes.is_running() {
             self.phase = Phase::Result;
+            self.result_scroll = ScrollState::new(result_capacity());
+            self.result_scroll
+                .update(processes.output.lines().count(), None);
         }
     }
 
@@ -517,10 +534,32 @@ impl ToolScreen for NmapScreen {
                 );
                 canvas.draw_text_clipped(&processes.message, 16, 36, 288, ACCENT_COLOR, 1);
                 let lines: Vec<&str> = processes.output.lines().collect();
-                let first = lines.len().saturating_sub(6);
-                for (i, line) in lines[first..].iter().enumerate() {
-                    canvas.draw_text_clipped(line, 16, 56 + i as i32 * 14, 288, TEXT_COLOR, 1);
+                let cap = result_capacity();
+                self.result_scroll.update(lines.len(), Some(cap));
+                let top = 54i32;
+                let row_h = 14i32;
+                let first = self.result_scroll.first();
+                for (i, line) in lines.iter().skip(first).take(cap).enumerate() {
+                    canvas.draw_text_clipped(line, 12, top + i as i32 * row_h, 296, TEXT_COLOR, 1);
                 }
+                draw_scroll_indicator(
+                    canvas,
+                    8,
+                    top - 1,
+                    304,
+                    cap as i32 * row_h,
+                    self.result_scroll.has_above(),
+                    self.result_scroll.has_below(),
+                    ACCENT_COLOR,
+                );
+                canvas.draw_text_clipped(
+                    "UP/DOWN: ver   A: configurar   B: salir",
+                    12,
+                    CONTENT_BOTTOM - 11,
+                    296,
+                    MUTED_COLOR,
+                    1,
+                );
             }
         }
     }

@@ -22,7 +22,6 @@ use super::{Outcome, ToolScreen};
 
 const CENTER_LAT: f64 = -25.2637;
 const CENTER_LON: f64 = -57.5759;
-const COS_LAT: f64 = 0.904_424_679; // cos(-25.2637 deg) precomputed for light CPU
 const FETCH_INTERVAL: Duration = Duration::from_secs(8);
 const FETCH_TIMEOUT_SECS: &str = "8";
 const MAX_TARGETS: usize = 80;
@@ -52,30 +51,77 @@ struct Target {
 }
 
 struct ZoomLevel {
-    radius_km: f64,
+    /// Pixels per degree of latitude/longitude (plate carree projection).
+    px_per_deg: f64,
     label: &'static str,
 }
 
 const ZOOMS: &[ZoomLevel] = &[
     ZoomLevel {
-        radius_km: 15.0,
-        label: "15KM",
+        px_per_deg: 0.85,
+        label: "MUNDO",
     },
     ZoomLevel {
-        radius_km: 50.0,
-        label: "50KM",
+        px_per_deg: 3.0,
+        label: "3000KM",
     },
     ZoomLevel {
-        radius_km: 150.0,
-        label: "150KM",
+        px_per_deg: 10.0,
+        label: "900KM",
+    },
+    ZoomLevel {
+        px_per_deg: 40.0,
+        label: "230KM",
+    },
+    ZoomLevel {
+        px_per_deg: 150.0,
+        label: "60KM",
+    },
+    ZoomLevel {
+        px_per_deg: 500.0,
+        label: "18KM",
     },
 ];
+
+/// Half of the map viewport height in degrees (centre y=120, top=28).
+const VIEW_HALF_DEG: f64 = 92.0;
 
 #[derive(Deserialize)]
 struct MapFile {
     #[allow(dead_code)]
     name: Option<String>,
     polylines: Vec<Vec<[f64; 2]>>,
+}
+
+/// One polyline plus its bounding box, so far-away geometry is skipped.
+struct MapLine {
+    points: Vec<[f64; 2]>,
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+}
+
+impl MapLine {
+    fn new(points: Vec<[f64; 2]>) -> Self {
+        let mut min_lat = f64::MAX;
+        let mut max_lat = f64::MIN;
+        let mut min_lon = f64::MAX;
+        let mut max_lon = f64::MIN;
+        for point in &points {
+            min_lat = min_lat.min(point[0]);
+            max_lat = max_lat.max(point[0]);
+            min_lon = min_lon.min(point[1]);
+            max_lon = max_lon.max(point[1]);
+        }
+        Self {
+            points,
+            min_lat,
+            max_lat,
+            min_lon,
+            max_lon,
+        }
+    }
 }
 
 enum WorkerMsg {
@@ -94,7 +140,7 @@ pub struct RadarScreen {
     last_fetch: Option<Instant>,
     rx: Option<Receiver<WorkerMsg>>,
     fetching: bool,
-    map_polylines: Vec<Vec<[f64; 2]>>,
+    map_lines: Vec<MapLine>,
     // Reused scratch to avoid alloc in draw
     draw_buf: String,
 }
@@ -103,8 +149,10 @@ impl RadarScreen {
     pub fn new(root: &Path) -> Self {
         let mut s = Self {
             root: root.to_path_buf(),
-            center_lat: CENTER_LAT,
-            center_lon: CENTER_LON,
+            // The world overview starts centred on 0,0 so every continent is
+            // visible; zooming in jumps to the Asuncion radar area.
+            center_lat: 0.0,
+            center_lon: 0.0,
             zoom_idx: 0,
             targets: Vec::new(),
             locked_target: None,
@@ -112,7 +160,7 @@ impl RadarScreen {
             last_fetch: None,
             rx: None,
             fetching: false,
-            map_polylines: Vec::new(),
+            map_lines: Vec::new(),
             draw_buf: String::with_capacity(48),
         };
         s.load_map();
@@ -121,30 +169,37 @@ impl RadarScreen {
     }
 
     fn load_map(&mut self) {
-        let path = self
-            .root
-            .join("assets")
-            .join("map")
-            .join("rio_paraguay.json");
-        if let Ok(data) = fs::read_to_string(path) {
-            if let Ok(map) = serde_json::from_str::<MapFile>(&data) {
-                self.map_polylines = map.polylines;
-            }
+        // World coastlines/borders are the base layer; the local river keeps
+        // the close-range view useful because Asuncion is inland.
+        for file in ["world.json", "rio_paraguay.json"] {
+            let path = self.root.join("assets").join("map").join(file);
+            let Ok(data) = fs::read_to_string(path) else {
+                continue;
+            };
+            let Ok(map) = serde_json::from_str::<MapFile>(&data) else {
+                continue;
+            };
+            self.map_lines.extend(
+                map.polylines
+                    .into_iter()
+                    .filter(|line| line.len() >= 2)
+                    .map(MapLine::new),
+            );
         }
-        if self.map_polylines.is_empty() {
-            // Minimal embedded fallback
-            self.map_polylines = vec![vec![
+        if self.map_lines.is_empty() {
+            // Minimal embedded fallback so the radar never renders empty.
+            self.map_lines.push(MapLine::new(vec![
                 [-25.1800, -57.6200],
                 [-25.2400, -57.6000],
                 [-25.2700, -57.5850],
                 [-25.3000, -57.6000],
                 [-25.3600, -57.6200],
-            ]];
+            ]));
         }
     }
 
     fn radius_km(&self) -> f64 {
-        ZOOMS[self.zoom_idx].radius_km
+        ZOOMS[self.zoom_idx].px_per_deg.recip() * VIEW_HALF_DEG * 110.574
     }
 
     fn spawn_fetch(&mut self) {
@@ -155,44 +210,56 @@ impl RadarScreen {
         self.last_fetch = Some(Instant::now());
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        let lat = self.center_lat;
-        let lon = self.center_lon;
-        let dist_nm = ((self.radius_km() * 1.2) / 1.852).ceil() as i32;
+        // The world overview is only context; keep receiving traffic around
+        // the radar's home area instead of the middle of the Atlantic.
+        let (lat, lon) = if self.zoom_idx == 0 {
+            (CENTER_LAT, CENTER_LON)
+        } else {
+            (self.center_lat, self.center_lon)
+        };
+        // Public ADS-B feeds reject very large radius requests; the map itself
+        // still shows the whole world, the feed covers the surrounding area.
+        let dist_nm = (((self.radius_km() * 1.2) / 1.852).ceil() as i32).clamp(10, 250);
         thread::Builder::new()
             .name("radar-fetch".into())
             .spawn(move || {
-                let msg = fetch_adsb(lat, lon, dist_nm.max(10));
+                let msg = fetch_adsb(lat, lon, dist_nm);
                 let _ = tx.send(msg);
             })
             .ok();
     }
 
     fn pan(&mut self, dx: f64, dy: f64) {
-        // pan proportional to zoom; at 15km move ~2km per press, scale by radius
-        let step_km = self.radius_km() / 8.0;
-        let dlat = (dy * step_km) / 110.574;
-        let dlon = (dx * step_km) / (111.320 * COS_LAT.max(0.1));
-        self.center_lat = (self.center_lat + dlat).clamp(-90.0, 90.0);
+        // Move a fraction of the visible height per press, in degrees.
+        let step_deg = (VIEW_HALF_DEG / ZOOMS[self.zoom_idx].px_per_deg) / 6.0;
+        let dlat = dy * step_deg;
+        let dlon = dx * step_deg;
+        self.center_lat = (self.center_lat + dlat).clamp(-85.0, 85.0);
         self.center_lon = (self.center_lon + dlon).clamp(-180.0, 180.0);
     }
 
     fn project(&self, lat: f64, lon: f64) -> Option<(i32, i32)> {
-        let r_km = self.radius_km();
-        if r_km <= 0.0 {
+        let scale = ZOOMS[self.zoom_idx].px_per_deg;
+        if scale <= 0.0 {
             return None;
         }
-        let dx_km = (lon - self.center_lon) * 111.320 * COS_LAT;
-        let dy_km = (lat - self.center_lat) * 110.574;
-        // map radius_km to 90 pixels (leave room for labels)
-        let scale = 90.0 / r_km;
-        let x = 160.0 + dx_km * scale;
-        let y = 120.0 - dy_km * scale;
-        let xi = x.round() as i32;
-        let yi = y.round() as i32;
-        if !(-20..=340).contains(&xi) || !(CONTENT_TOP - 20..=CONTENT_BOTTOM + 20).contains(&yi) {
-            return None;
-        }
-        Some((xi, yi))
+        let x = 160.0 + (lon - self.center_lon) * scale;
+        let y = 120.0 - (lat - self.center_lat) * scale;
+        // Callers clip; returning far-away points lets a segment that crosses
+        // the viewport still be drawn instead of being discarded whole.
+        Some((x.round() as i32, y.round() as i32))
+    }
+
+    fn view_bounds(&self) -> (f64, f64, f64, f64) {
+        let scale = ZOOMS[self.zoom_idx].px_per_deg;
+        let half_lat = VIEW_HALF_DEG / scale + 2.0;
+        let half_lon = 162.0 / scale + 2.0;
+        (
+            self.center_lat - half_lat,
+            self.center_lat + half_lat,
+            self.center_lon - half_lon,
+            self.center_lon + half_lon,
+        )
     }
 
     fn nearest_to_center(&self) -> Option<String> {
@@ -242,6 +309,14 @@ impl ToolScreen for RadarScreen {
             }
             Action::Open => {
                 self.zoom_idx = (self.zoom_idx + 1) % ZOOMS.len();
+                if self.zoom_idx == 1 {
+                    // Leaving the world overview: focus the local radar area.
+                    self.center_lat = CENTER_LAT;
+                    self.center_lon = CENTER_LON;
+                } else if self.zoom_idx == 0 {
+                    self.center_lat = 0.0;
+                    self.center_lon = 0.0;
+                }
                 Outcome::Stay
             }
             Action::Start => {
@@ -294,11 +369,14 @@ impl ToolScreen for RadarScreen {
                 }
             }
         }
-        // Check lock validity
-        if let Some(id) = self.locked_target.as_deref() {
-            if !self.targets.iter().any(|t| t.id == id) {
-                // keep lock id; target may reappear next fetch
-            }
+        // Drop a lock whose aircraft is no longer present.
+        let lock_missing = self
+            .locked_target
+            .as_deref()
+            .map(|id| !self.targets.iter().any(|t| t.id == id))
+            .unwrap_or(false);
+        if lock_missing {
+            self.locked_target = None;
         }
         // Periodic fetch
         let due = self
@@ -335,28 +413,41 @@ impl ToolScreen for RadarScreen {
 impl RadarScreen {
     fn draw_map(&self, canvas: &mut Canvas) {
         let color = rgb(70, 130, 170);
-        for poly in &self.map_polylines {
-            if poly.len() < 2 {
+        let (min_lat, max_lat, min_lon, max_lon) = self.view_bounds();
+        for line in &self.map_lines {
+            if line.max_lat < min_lat
+                || line.min_lat > max_lat
+                || line.max_lon < min_lon
+                || line.min_lon > max_lon
+            {
                 continue;
             }
-            let mut prev: Option<(i32, i32)> = None;
-            for pt in poly {
+            if line.points.len() < 2 {
+                continue;
+            }
+            let mut prev: Option<(f64, i32, i32)> = None;
+            for pt in &line.points {
                 let cur = self.project(pt[0], pt[1]);
-                if let (Some((x0, y0)), Some((x1, y1))) = (prev, cur) {
-                    draw_clipped_line(canvas, x0, y0, x1, y1, color);
+                if let (Some((plon, x0, y0)), Some((x1, y1))) = (prev, cur) {
+                    // Skip antimeridian wrap streaks.
+                    if (pt[1] - plon).abs() <= 180.0 && (x0, y0) != (x1, y1) {
+                        draw_clipped_line(canvas, x0, y0, x1, y1, color);
+                    }
                 }
-                prev = cur;
+                if let Some((x, y)) = cur {
+                    prev = Some((pt[1], x, y));
+                }
             }
         }
     }
 
     fn draw_rings(&self, canvas: &mut Canvas) {
         let ring_color = rgb(55, 55, 55);
-        let r_km = self.radius_km();
+        let scale = ZOOMS[self.zoom_idx].px_per_deg;
         for frac in [0.33f64, 0.66, 1.0] {
             let r_px = (90.0 * frac) as i32;
             draw_circle(canvas, 160, 120, r_px, ring_color);
-            let km = (r_km * frac) as i32;
+            let km = ((r_px as f64 / scale) * 110.574) as i32;
             self_draw_km_label(canvas, 160 + r_px + 2, 118, km);
         }
     }
@@ -368,6 +459,14 @@ impl RadarScreen {
         canvas.line(160, 120 - 8, 160, 120 - 2, c);
         canvas.line(160, 120 + 2, 160, 120 + 8, c);
         canvas.set_pixel(160, 120, ACCENT_COLOR);
+        // In the world overview mark the home radar area (Asuncion).
+        if self.zoom_idx == 0 {
+            if let Some((x, y)) = self.project(CENTER_LAT, CENTER_LON) {
+                if (CONTENT_TOP..CONTENT_BOTTOM).contains(&y) {
+                    canvas.fill_rect(x - 1, y - 1, 3, 3, ACCENT_COLOR);
+                }
+            }
+        }
     }
 
     fn draw_targets(&mut self, canvas: &mut Canvas) {
@@ -491,11 +590,60 @@ fn clipped_set_pixel(canvas: &mut Canvas, x: i32, y: i32, color: Color) {
 }
 
 fn draw_clipped_line(canvas: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, color: Color) {
-    if (y0 < CONTENT_TOP && y1 < CONTENT_TOP) || (y0 >= CONTENT_BOTTOM && y1 >= CONTENT_BOTTOM) {
-        return;
-    }
+    let max_x = SCREEN_WIDTH as i32 - 1;
+    let min_y = CONTENT_TOP;
+    let max_y = CONTENT_BOTTOM - 1;
+    // Cohen-Sutherland clip: avoids walking thousands of pixels for a segment
+    // that starts far outside the viewport (common on the world map).
+    let mut codes = [
+        out_code(x0, y0, max_x, min_y, max_y),
+        out_code(x1, y1, max_x, min_y, max_y),
+    ];
     let mut x0 = x0;
     let mut y0 = y0;
+    let mut x1 = x1;
+    let mut y1 = y1;
+    loop {
+        if codes[0] == 0 && codes[1] == 0 {
+            break;
+        }
+        if codes[0] & codes[1] != 0 {
+            return;
+        }
+        let code = if codes[0] != 0 { codes[0] } else { codes[1] };
+        let (x, y) = if code & 8 != 0 {
+            (
+                x0 as f64 + (x1 - x0) as f64 * (min_y - y0) as f64 / (y1 - y0) as f64,
+                min_y as f64,
+            )
+        } else if code & 4 != 0 {
+            (
+                x0 as f64 + (x1 - x0) as f64 * (max_y - y0) as f64 / (y1 - y0) as f64,
+                max_y as f64,
+            )
+        } else if code & 2 != 0 {
+            (
+                max_x as f64,
+                y0 as f64 + (y1 - y0) as f64 * (max_x - x0) as f64 / (x1 - x0) as f64,
+            )
+        } else {
+            (
+                0.0,
+                y0 as f64 + (y1 - y0) as f64 * (0 - x0) as f64 / (x1 - x0) as f64,
+            )
+        };
+        let x = x.round() as i32;
+        let y = y.round() as i32;
+        if code == codes[0] {
+            x0 = x;
+            y0 = y;
+            codes[0] = out_code(x0, y0, max_x, min_y, max_y);
+        } else {
+            x1 = x;
+            y1 = y;
+            codes[1] = out_code(x1, y1, max_x, min_y, max_y);
+        }
+    }
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
@@ -516,6 +664,21 @@ fn draw_clipped_line(canvas: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, co
             y0 += sy;
         }
     }
+}
+
+fn out_code(x: i32, y: i32, max_x: i32, min_y: i32, max_y: i32) -> u8 {
+    let mut code = 0u8;
+    if x < 0 {
+        code |= 1;
+    } else if x > max_x {
+        code |= 2;
+    }
+    if y < min_y {
+        code |= 8;
+    } else if y > max_y {
+        code |= 4;
+    }
+    code
 }
 
 fn draw_circle(canvas: &mut Canvas, cx: i32, cy: i32, r: i32, color: Color) {
@@ -554,8 +717,12 @@ fn plot_circle_points(canvas: &mut Canvas, cx: i32, cy: i32, x: i32, y: i32, col
 fn self_draw_km_label(canvas: &mut Canvas, x: i32, y: i32, km: i32) {
     let mut buf = String::with_capacity(8);
     use std::fmt::Write as _;
-    let _ = write!(buf, "{}km", km);
-    canvas.draw_text_clipped(&buf, x, y, 30, rgb(90, 90, 90), 1);
+    if km >= 1000 {
+        let _ = write!(buf, "{}K", (km as f64 / 1000.0).round() as i32);
+    } else {
+        let _ = write!(buf, "{}km", km);
+    }
+    canvas.draw_text_clipped(&buf, x, y, 40, rgb(90, 90, 90), 1);
 }
 
 fn draw_target_icon(canvas: &mut Canvas, x: i32, y: i32, track_deg: f32, color: Color) {
