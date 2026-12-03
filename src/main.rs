@@ -110,6 +110,7 @@ fn run(root: &Path) -> Result<(), String> {
     let mut next_stats = Instant::now();
     let mut running = true;
     let mut dirty = true;
+    let mut last_presented: Vec<u32> = Vec::new();
 
     while running {
         processes.update();
@@ -176,9 +177,14 @@ fn run(root: &Path) -> Result<(), String> {
                 &stats,
                 &mut alert,
             );
-
-            if let Err(error) = backend.present(&canvas) {
-                crate::core::logging::event("WARN", "platform", &format!("present: {error}"));
+            let pixels = canvas.pixels();
+            let should_present = last_presented.is_empty() || last_presented.as_slice() != pixels;
+            if should_present {
+                if let Err(error) = backend.present(&canvas) {
+                    crate::core::logging::event("WARN", "platform", &format!("present: {error}"));
+                }
+                last_presented.resize(pixels.len(), 0);
+                last_presented.copy_from_slice(pixels);
             }
             dirty = false;
         }
