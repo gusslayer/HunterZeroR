@@ -6,6 +6,7 @@ cd "$ROOT_DIR"
 
 log()  { echo "[HunterZero] $*"; }
 warn() { echo "[HunterZero][WARN] $*" >&2; }
+trap 'rc=$?; warn "Actualización falló (línea ${BASH_LINENO[0]:-?}, rc=$rc). Revisa logs/commands/latest.log o ejecuta: sudo bash deploy/update.sh --force"; exit $rc' ERR
 
 for cmd in iw rfkill bluetoothctl aplay; do
   command -v "$cmd" >/dev/null 2>&1 || warn "Falta comando runtime: $cmd (ejecuta: sudo bash deploy/deps.sh)"
@@ -65,22 +66,29 @@ if [[ "$NEED_BUILD" -eq 0 && -f "$BIN_SRC" ]]; then
 fi
 
 if [[ "$NEED_BUILD" -eq 1 ]]; then
-  # Cargar cargo si hace falta (incluye instalación del usuario original bajo sudo)
+  # Cargar cargo si hace falta (servicio root, sudo, o usuario con cargo en /home/*).
   if ! command -v cargo >/dev/null 2>&1; then
-    if [[ -f "$HOME/.cargo/env" ]]; then
-      # shellcheck source=/dev/null
-      . "$HOME/.cargo/env"
-    elif [[ -n "${SUDO_USER:-}" ]]; then
+    CARGO_CANDIDATES=()
+    [[ -n "${HOME:-}" ]] && CARGO_CANDIDATES+=("$HOME/.cargo/env")
+    if [[ -n "${SUDO_USER:-}" ]]; then
       SUDO_HOME="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
       [[ -z "$SUDO_HOME" ]] && SUDO_HOME="/home/$SUDO_USER"
-      if [[ -f "$SUDO_HOME/.cargo/env" ]]; then
-        # shellcheck source=/dev/null
-        . "$SUDO_HOME/.cargo/env"
-      fi
-      export PATH="$SUDO_HOME/.cargo/bin:$PATH"
+      CARGO_CANDIDATES+=("$SUDO_HOME/.cargo/env")
     fi
+    for home_dir in /home/* /root; do
+      [[ -d "$home_dir" ]] && CARGO_CANDIDATES+=("$home_dir/.cargo/env")
+    done
+    for cargo_env in "${CARGO_CANDIDATES[@]}"; do
+      if [[ -f "$cargo_env" ]]; then
+        # shellcheck source=/dev/null
+        . "$cargo_env"
+        cargo_home_dir="$(dirname "$(dirname "$cargo_env")")"
+        export PATH="$cargo_home_dir/.cargo/bin:$PATH"
+        command -v cargo >/dev/null 2>&1 && break
+      fi
+    done
   fi
-  export PATH="$HOME/.cargo/bin:$PATH"
+  export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
   command -v cargo >/dev/null 2>&1 || {
     warn "cargo no encontrado; no se puede compilar."
     warn "Si Rust está instalado para otro usuario, ejecuta: sudo -E bash deploy/update.sh --force"
@@ -342,6 +350,7 @@ fi
 # hunterzero.service. A plain systemctl restart would kill this process via the
 # service cgroup before it can finish. Schedule the restart in a detached
 # transient unit so the update can complete cleanly.
+sync || true
 log "Actualización completa. Reiniciando servicio..."
 restart_scheduled=0
 if command -v systemd-run >/dev/null 2>&1; then

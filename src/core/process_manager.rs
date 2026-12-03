@@ -18,8 +18,8 @@ pub const UPDATE_DEPENDENCY_HINT: &str =
     "Si falta una dependencia, ejecuta: sudo bash deploy/deps.sh.";
 pub const MAX_COMMAND_TIMEOUT_SECONDS: u64 = 180;
 pub const UPDATE_TIMEOUT_SECONDS: u64 = 1800;
-const MAX_DISPLAY_OUTPUT: usize = 8192;
-const MAX_DISPLAY_LINES: usize = 24;
+const MAX_DISPLAY_OUTPUT: usize = 32768;
+const MAX_DISPLAY_LINES: usize = 80;
 
 struct RunningCommand {
     label: String,
