@@ -84,7 +84,11 @@ if [[ "$NEED_BUILD" -eq 1 ]]; then
         . "$cargo_env"
         cargo_home_dir="$(dirname "$(dirname "$cargo_env")")"
         export PATH="$cargo_home_dir/.cargo/bin:$PATH"
-        command -v cargo >/dev/null 2>&1 && break
+        [[ -d "$cargo_home_dir/.cargo" ]] && export CARGO_HOME="$cargo_home_dir/.cargo"
+        [[ -d "$cargo_home_dir/.rustup" ]] && export RUSTUP_HOME="$cargo_home_dir/.rustup"
+        if command -v cargo >/dev/null 2>&1 || command -v rustup >/dev/null 2>&1; then
+          break
+        fi
       fi
     done
   fi

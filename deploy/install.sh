@@ -92,10 +92,28 @@ cleanup_temp_swap() {
 }
 
 ensure_rust() {
-  if ! require_cmd cargo && [[ -f "$HOME/.cargo/env" ]]; then
-    # shellcheck source=/dev/null
-    . "$HOME/.cargo/env"
-    export PATH="$HOME/.cargo/bin:$PATH"
+  if ! command -v cargo >/dev/null 2>&1 && ! command -v rustup >/dev/null 2>&1; then
+    CARGO_CANDIDATES=()
+    [[ -n "${HOME:-}" ]] && CARGO_CANDIDATES+=("$HOME/.cargo/env")
+    if [[ -n "${SUDO_USER:-}" ]]; then
+      SUDO_HOME="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+      [[ -z "$SUDO_HOME" ]] && SUDO_HOME="/home/$SUDO_USER"
+      CARGO_CANDIDATES+=("$SUDO_HOME/.cargo/env")
+    fi
+    for home_dir in /home/* /root; do
+      [[ -d "$home_dir" ]] && CARGO_CANDIDATES+=("$home_dir/.cargo/env")
+    done
+    for cargo_env in "${CARGO_CANDIDATES[@]}"; do
+      if [[ -f "$cargo_env" ]]; then
+        # shellcheck source=/dev/null
+        . "$cargo_env"
+        cargo_home_dir="$(dirname "$(dirname "$cargo_env")")"
+        export PATH="$cargo_home_dir/.cargo/bin:$PATH"
+        [[ -d "$cargo_home_dir/.cargo" ]] && export CARGO_HOME="$cargo_home_dir/.cargo"
+        [[ -d "$cargo_home_dir/.rustup" ]] && export RUSTUP_HOME="$cargo_home_dir/.rustup"
+        command -v cargo >/dev/null 2>&1 || command -v rustup >/dev/null 2>&1 && break
+      fi
+    done
   fi
 
   if require_cmd cargo || require_cmd rustup; then
