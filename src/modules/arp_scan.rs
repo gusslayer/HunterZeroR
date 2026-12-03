@@ -36,8 +36,8 @@ static HELP: &[HelpSection] = &[
         heading: "ARP SCAN",
         paragraphs: &[
             "Escanea la red LAN local y muestra IP, MAC y fabricante.",
-            "Usa arp-scan; si no esta instalado, usa nmap -sn. Solo datos reales de la LAN.",
-            "Requiere permisos de red/root.",
+            "Usa arp-scan. Si falta, intenta instalarlo con apt.",
+            "Solo datos reales de la LAN. Requiere root/red.",
         ],
     },
     HelpSection {
@@ -333,18 +333,160 @@ fn run_arp_scan(stop: &AtomicBool) -> WorkerMsg {
             // The service runs as root; this covers manual runs without sudo.
             match run_arp_scan_cmd(stop, true) {
                 Ok(entries) => WorkerMsg::Done(entries),
-                Err(e2) if e2.kind == ScanErrKind::NotFound => run_nmap_scan(stop),
+                Err(e2) if e2.kind == ScanErrKind::NotFound => {
+                    handle_missing_arp_scan(stop, e2.message)
+                }
                 Err(e2) => WorkerMsg::Error(format!(
                     "arp-scan sin permisos: {}. Ejecuta como root o con sudo.",
                     truncate(&e2.message, 80)
                 )),
             }
         }
-        // arp-scan is not installed on every image: nmap's ping scan also uses
-        // ARP on the local network, so the results are real hosts with MACs.
-        Err(err) if err.kind == ScanErrKind::NotFound => run_nmap_scan(stop),
+        Err(err) if err.kind == ScanErrKind::NotFound => handle_missing_arp_scan(stop, err.message),
         Err(err) => WorkerMsg::Error(err.message),
     }
+}
+
+fn handle_missing_arp_scan(stop: &AtomicBool, not_found_msg: String) -> WorkerMsg {
+    if stop.load(Ordering::SeqCst) {
+        return WorkerMsg::Error("Cancelado.".into());
+    }
+    match ensure_arp_scan_installed(stop) {
+        Ok(()) => match run_arp_scan_cmd(stop, false) {
+            Ok(entries) => WorkerMsg::Done(entries),
+            Err(err) if err.kind == ScanErrKind::Permission => match run_arp_scan_cmd(stop, true) {
+                Ok(entries) => WorkerMsg::Done(entries),
+                Err(e2) => WorkerMsg::Error(e2.message),
+            },
+            Err(err) => WorkerMsg::Error(err.message),
+        },
+        Err(install_err) => {
+            logging::event(
+                "WARN",
+                "arp_scan",
+                &format!("arp-scan no disponible: {install_err}"),
+            );
+            // Real LAN scan fallback: nmap -sn reports MACs on local Ethernet/Wi-Fi.
+            match run_nmap_scan(stop) {
+                WorkerMsg::Done(entries) => WorkerMsg::Done(entries),
+                WorkerMsg::Error(nmap_err) => WorkerMsg::Error(format!(
+                    "arp-scan no instalado: {}. {}. {}",
+                    truncate(&not_found_msg, 60),
+                    truncate(&install_err, 80),
+                    truncate(&nmap_err, 80)
+                )),
+            }
+        }
+    }
+}
+
+fn ensure_arp_scan_installed(stop: &AtomicBool) -> Result<(), String> {
+    if command_exists("arp-scan") {
+        return Ok(());
+    }
+    logging::event("INFO", "arp_scan", "arp-scan ausente; instalando con apt");
+    let install_cmds: &[(&str, &[&str])] = &[
+        (
+            "apt-get",
+            &["install", "-y", "--no-install-recommends", "arp-scan"],
+        ),
+        (
+            "sudo",
+            &[
+                "-n",
+                "apt-get",
+                "install",
+                "-y",
+                "--no-install-recommends",
+                "arp-scan",
+            ],
+        ),
+    ];
+
+    let mut last_err = String::from("apt-get no disponible");
+    for (bin, args) in install_cmds {
+        if stop.load(Ordering::SeqCst) {
+            return Err("Cancelado.".into());
+        }
+        match run_install_cmd(stop, bin, args) {
+            Ok(()) => {
+                if command_exists("arp-scan") {
+                    logging::event("INFO", "arp_scan", "arp-scan instalado");
+                    return Ok(());
+                }
+                last_err = "instalacion termino pero arp-scan no aparece en PATH".into();
+            }
+            Err(err) => last_err = err,
+        }
+    }
+
+    // A stale package index can cause "Unable to locate package".
+    let lower = last_err.to_ascii_lowercase();
+    if lower.contains("unable to locate")
+        || lower.contains("not found")
+        || lower.contains("no installation candidate")
+    {
+        for (bin, args) in [
+            ("apt-get", &["update"][..]),
+            ("sudo", &["-n", "apt-get", "update"][..]),
+        ] {
+            if stop.load(Ordering::SeqCst) {
+                return Err("Cancelado.".into());
+            }
+            if run_install_cmd(stop, bin, args).is_ok() {
+                break;
+            }
+        }
+        for (bin, args) in install_cmds {
+            if stop.load(Ordering::SeqCst) {
+                return Err("Cancelado.".into());
+            }
+            match run_install_cmd(stop, bin, args) {
+                Ok(()) if command_exists("arp-scan") => {
+                    logging::event("INFO", "arp_scan", "arp-scan instalado tras apt-get update");
+                    return Ok(());
+                }
+                Ok(()) => {
+                    last_err = "instalacion termino pero arp-scan no aparece en PATH".into();
+                }
+                Err(err) => last_err = err,
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+fn run_install_cmd(stop: &AtomicBool, bin: &str, args: &[&str]) -> Result<(), String> {
+    if stop.load(Ordering::SeqCst) {
+        return Err("Cancelado.".into());
+    }
+    let output = Command::new(bin)
+        .args(args)
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .output()
+        .map_err(|e| format!("{bin}: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&output.stderr);
+    let msg = err.trim();
+    if msg.is_empty() {
+        Err(format!(
+            "{bin} fallo (codigo {})",
+            output.status.code().unwrap_or(-1)
+        ))
+    } else {
+        Err(truncate(msg, 140).to_string())
+    }
+}
+
+fn command_exists(cmd: &str) -> bool {
+    Command::new("sh")
+        .args(["-lc", &format!("command -v {cmd} >/dev/null 2>&1")])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn run_nmap_scan(stop: &AtomicBool) -> WorkerMsg {
