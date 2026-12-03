@@ -39,15 +39,6 @@ const GRAPH_BOTTOM: i32 = 198;
 const GRAPH_W: i32 = GRAPH_RIGHT - GRAPH_LEFT;
 const GRAPH_H: i32 = GRAPH_BOTTOM - GRAPH_TOP;
 
-const CONTOUR_LEVELS: [(i32, &str, Color); 6] = [
-    (-85, "-85", rgb(70, 130, 255)),
-    (-75, "-75", rgb(80, 220, 220)),
-    (-65, "-65", rgb(110, 220, 110)),
-    (-55, "-55", rgb(235, 220, 70)),
-    (-45, "-45", rgb(255, 160, 50)),
-    (-35, "-35", rgb(255, 90, 90)),
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Discover,
@@ -539,20 +530,6 @@ impl WifiSurveyScreen {
             GRID_COLOR,
         );
 
-        // Horizontal reference lines for dB levels (classic analyzer style)
-        for (level_dbm, _label, color) in CONTOUR_LEVELS {
-            if level_dbm < self.v_min || level_dbm > self.v_max {
-                continue;
-            }
-            let y = self.dbm_to_graph_y(level_dbm);
-            // draw a dotted-ish line by stepping
-            let mut x = GRAPH_LEFT;
-            while x <= GRAPH_LEFT + GRAPH_W {
-                canvas.set_pixel(x, y, color);
-                x += 2;
-            }
-        }
-
         let samples = self.visible_history();
         if samples.len() < 2 {
             let msg = if self.mode == Mode::Discover {
@@ -569,7 +546,6 @@ impl WifiSurveyScreen {
                 "TIP: ejecutar como root"
             };
             canvas.draw_text_clipped(tip, GRAPH_LEFT + 4, GRAPH_TOP + 22, GRAPH_W, MUTED_COLOR, 1);
-            self.draw_legend_below(canvas);
             return;
         }
 
@@ -577,7 +553,7 @@ impl WifiSurveyScreen {
         let n = samples.len();
         let x_at = |i: usize| -> i32 { GRAPH_LEFT + (i as i32 * max_x) / (n as i32 - 1) };
 
-        // Draw signal trace (classic line)
+        // Curva de potencia dB (única línea, fácil de leer).
         let trace_color = rgb(120, 255, 120);
         let mut prev_x = x_at(0);
         let mut prev_y = self.dbm_to_graph_y(samples[0]);
@@ -588,21 +564,25 @@ impl WifiSurveyScreen {
             prev_x = x;
             prev_y = y;
         }
+        let current_y = self.dbm_to_graph_y(*samples.last().unwrap_or(&-90));
+        canvas.fill_rect(prev_x - 1, current_y - 1, 3, 3, ACCENT_COLOR);
 
-        self.draw_legend_below(canvas);
-    }
-
-    fn draw_legend_below(&self, canvas: &mut Canvas) {
-        let legend_y = GRAPH_BOTTOM + 3;
-        let mut legend_x = GRAPH_LEFT;
-        for (dbm, label, color) in CONTOUR_LEVELS {
-            if dbm < self.v_min || dbm > self.v_max {
-                continue;
-            }
-            canvas.fill_rect(legend_x, legend_y + 2, 8, 2, color);
-            canvas.draw_text(label, legend_x + 10, legend_y, color, 1);
-            legend_x += 46;
-        }
+        canvas.draw_text_clipped(
+            &format!("{}dBm", self.v_max),
+            GRAPH_LEFT + 2,
+            GRAPH_TOP + 2,
+            44,
+            MUTED_COLOR,
+            1,
+        );
+        canvas.draw_text_clipped(
+            &format!("{}dBm", self.v_min),
+            GRAPH_LEFT + 2,
+            GRAPH_BOTTOM - 10,
+            44,
+            MUTED_COLOR,
+            1,
+        );
     }
 
     fn draw_save_flash(&self, canvas: &mut Canvas) {
