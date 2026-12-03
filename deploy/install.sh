@@ -108,19 +108,26 @@ ensure_rust() {
     export PATH="$HOME/.cargo/bin:$PATH"
   fi
 
-  require_cmd cargo || die "Cargo no quedó disponible. Ejecuta: source \"$HOME/.cargo/env\""
-  require_cmd rustc || die "rustc no quedó disponible tras instalar Rust."
+  require_cmd cargo || require_cmd rustup || die "Cargo/rustup no disponible. Instala Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
   if require_cmd rustup; then
+    rustup default stable >/dev/null 2>&1 || true
     if ! rustup show active-toolchain >/dev/null 2>&1; then
-      rustup default stable >/dev/null 2>&1 || rustup toolchain install stable >/dev/null 2>&1 || true
+      installed_toolchain="$(rustup toolchain list 2>/dev/null | awk 'NF{print $1; exit}')"
+      if [[ -n "$installed_toolchain" ]]; then
+        rustup default "$installed_toolchain" >/dev/null 2>&1 || true
+      fi
+    fi
+    if ! rustup show active-toolchain >/dev/null 2>&1; then
+      warn "rustup sin toolchain activa; intentando instalar stable..."
+      rustup toolchain install stable --profile minimal >/dev/null 2>&1 || true
       rustup default stable >/dev/null 2>&1 || true
     fi
-    rustup default stable >/dev/null 2>&1 || warn "No se pudo fijar toolchain stable (continuando)."
     rustup component add rustfmt clippy >/dev/null 2>&1 ||
       warn "No se pudieron instalar rustfmt/clippy; los gates de formato/lint se omitirán."
   fi
-  rustup show active-toolchain >/dev/null 2>&1 || warn "rustup no tiene toolchain activa; configura: rustup default stable"
-  log "Toolchain: $(rustc --version 2>/dev/null || echo rustc-no-disponible) / $(cargo --version 2>/dev/null || echo cargo-no-disponible)"
+  cargo --version >/dev/null 2>&1 || die "cargo no puede ejecutarse (¿rustup sin default?). Ejecuta: rustup default stable"
+  rustc --version >/dev/null 2>&1 || die "rustc no puede ejecutarse. Ejecuta: rustup default stable"
+  log "Toolchain: $(rustc --version) / $(cargo --version)"
 }
 
 write_display_config() {

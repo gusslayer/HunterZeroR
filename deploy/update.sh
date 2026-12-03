@@ -98,14 +98,22 @@ if [[ "$NEED_BUILD" -eq 1 ]]; then
 
   # rustup puede tener cargo instalado pero sin toolchain default (común en servicios root).
   if command -v rustup >/dev/null 2>&1; then
+    rustup default stable >/dev/null 2>&1 || true
     if ! rustup show active-toolchain >/dev/null 2>&1; then
-      installed_toolchain="$(rustup toolchain list 2>/dev/null | head -n1 | awk '{print $1}')"
+      installed_toolchain="$(rustup toolchain list 2>/dev/null | awk 'NF{print $1; exit}')"
       if [[ -n "$installed_toolchain" ]]; then
         rustup default "$installed_toolchain" >/dev/null 2>&1 || true
-      else
-        rustup default stable >/dev/null 2>&1 || true
       fi
     fi
+    if ! rustup show active-toolchain >/dev/null 2>&1; then
+      warn "rustup sin toolchain activa; intentando instalar stable..."
+      rustup toolchain install stable --profile minimal >/dev/null 2>&1 || true
+      rustup default stable >/dev/null 2>&1 || true
+    fi
+  fi
+  if ! cargo --version >/dev/null 2>&1; then
+    warn "cargo no puede ejecutarse (¿rustup sin default?). Ejecuta: rustup default stable"
+    exit 1
   fi
 
   JOBS=1
