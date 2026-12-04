@@ -1,10 +1,10 @@
-//! DNS lookup screen with a gamepad hostname editor and an IP result view.
+//! DNS lookup screen with a gamepad character-matrix hostname editor and an IP result view.
 
 use crate::core::input::Action;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::SystemStats;
 use crate::core::ui::{
-    draw_frame, draw_help, draw_row, help_capacity, EditResult, HelpSection, HostnameEditor,
+    draw_frame, draw_help, draw_row, help_capacity, CharGridAction, CharGridInput, HelpSection,
     ScrollState,
 };
 use crate::core::validation::normalize_hostname;
@@ -21,8 +21,8 @@ static HELP: &[HelpSection] = &[
     HelpSection {
         heading: "CONFIGURAR",
         paragraphs: &[
-            "HOST: izquierda/derecha mueve el cursor.",
-            "Arriba/abajo cambia el caracter; DEL borra y OK guarda.",
+            "HOST: se edita con la matriz de caracteres (D-pad mueve, A selecciona).",
+            "Aa mayus/minus, SP espacio, DEL borra, OK/START confirma.",
         ],
     },
     HelpSection {
@@ -45,7 +45,8 @@ enum Phase {
 }
 
 pub struct NsLookupScreen {
-    editor: HostnameEditor,
+    host: String,
+    host_input: Option<CharGridInput>,
     record_type: usize,
     rows: [&'static str; 5],
     selected: usize,
@@ -57,7 +58,8 @@ pub struct NsLookupScreen {
 impl NsLookupScreen {
     pub fn new() -> Self {
         Self {
-            editor: HostnameEditor::new("example.com"),
+            host: "example.com".to_string(),
+            host_input: None,
             record_type: 0,
             rows: ["HOST", "TIPO REGISTRO", "CONSULTAR DNS", "AYUDA", "VOLVER"],
             selected: 0,
@@ -83,7 +85,7 @@ impl NsLookupScreen {
             }
             Action::Open | Action::Start => match self.selected {
                 0 => {
-                    self.editor.begin();
+                    self.host_input = Some(CharGridInput::new(&self.host, 63));
                     self.phase = Phase::EditHost;
                 }
                 2 => {
@@ -104,7 +106,7 @@ impl NsLookupScreen {
     }
 
     fn start_command(&mut self, processes: &mut ProcessManager) {
-        let hostname = self.editor.value();
+        let hostname = self.host.clone();
         let command = match build_nslookup_command(&hostname, RECORD_TYPES[self.record_type]) {
             Ok(command) => command,
             Err(error) => {
@@ -137,9 +139,31 @@ impl ToolScreen for NsLookupScreen {
     fn handle(&mut self, action: Action, processes: &mut ProcessManager) -> Outcome {
         match self.phase {
             Phase::EditHost => {
-                if let Some(EditResult::Saved | EditResult::Cancelled) =
-                    self.editor.handle(action.as_open())
-                {
+                if let Some(input) = self.host_input.as_mut() {
+                    match input.handle(action) {
+                        CharGridAction::Submit => {
+                            let value = input.value.trim().to_string();
+                            match normalize_hostname(&value) {
+                                Ok(normalized) => {
+                                    self.host = normalized;
+                                    self.host_input = None;
+                                    self.phase = Phase::Settings;
+                                }
+                                Err(err) => {
+                                    processes.message = err;
+                                    self.addresses.clear();
+                                    self.host_input = None;
+                                    self.phase = Phase::Result;
+                                }
+                            }
+                        }
+                        CharGridAction::Cancel => {
+                            self.host_input = None;
+                            self.phase = Phase::Settings;
+                        }
+                        CharGridAction::None => {}
+                    }
+                } else {
                     self.phase = Phase::Settings;
                 }
                 Outcome::Stay
@@ -196,7 +220,9 @@ impl ToolScreen for NsLookupScreen {
 
     fn draw(&mut self, canvas: &mut Canvas, processes: &ProcessManager, _stats: &SystemStats) {
         if self.phase == Phase::EditHost {
-            self.editor.draw(canvas);
+            if let Some(input) = self.host_input.as_ref() {
+                input.draw(canvas, "HOST / DOMINIO", "A:sel START:guardar B:borrar");
+            }
             return;
         }
         if self.phase == Phase::Help {
@@ -213,7 +239,7 @@ impl ToolScreen for NsLookupScreen {
         match self.phase {
             Phase::Settings => {
                 let values = [
-                    self.editor.value(),
+                    self.host.clone(),
                     RECORD_TYPES[self.record_type].to_string(),
                     String::new(),
                     String::new(),
@@ -243,7 +269,7 @@ impl ToolScreen for NsLookupScreen {
             }
             Phase::Confirm => {
                 let lines = [
-                    format!("HOST: {}", self.editor.value()),
+                    format!("HOST: {}", self.host),
                     format!("TIPO: {}", RECORD_TYPES[self.record_type]),
                     "A: EJECUTAR  B: CANCELAR".to_string(),
                 ];
@@ -259,7 +285,7 @@ impl ToolScreen for NsLookupScreen {
             Phase::Running => {
                 canvas.draw_text("CONSULTANDO DNS...", 16, 38, TEXT_COLOR, 1);
                 canvas.draw_text_clipped(
-                    &format!("HOST: {}", self.editor.value()),
+                    &format!("HOST: {}", self.host),
                     16,
                     60,
                     288,

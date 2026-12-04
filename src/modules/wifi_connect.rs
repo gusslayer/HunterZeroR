@@ -12,7 +12,10 @@ use crate::core::input::Action;
 use crate::core::logging;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::SystemStats;
-use crate::core::ui::{draw_help, draw_scroll_indicator, help_capacity, HelpSection, ScrollState};
+use crate::core::ui::{
+    draw_help, draw_scroll_indicator, help_capacity, CharGridAction, CharGridInput, HelpSection,
+    ScrollState,
+};
 use crate::gfx::Canvas;
 use crate::theme::*;
 
@@ -49,18 +52,6 @@ static HELP: &[HelpSection] = &[
     },
 ];
 
-const PW_GRID: [[&str; 8]; 8] = [
-    ["a", "b", "c", "d", "e", "f", "g", "h"],
-    ["i", "j", "k", "l", "m", "n", "o", "p"],
-    ["q", "r", "s", "t", "u", "v", "w", "x"],
-    ["y", "z", "0", "1", "2", "3", "4", "5"],
-    ["6", "7", "8", "9", ".", ",", ":", ";"],
-    ["-", "_", "=", "+", "!", "@", "#", "$"],
-    ["%", "^", "&", "*", "(", ")", "[", "]"],
-    ["{", "}", "/", "?", "Aa", "SP", "DEL", "OK"],
-];
-const PW_MAX: usize = 64;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     List,
@@ -79,10 +70,7 @@ pub struct WifiConnectScreen {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     selected_net: Option<WifiNet>,
-    password: String,
-    pw_row: usize,
-    pw_col: usize,
-    pw_uppercase: bool,
+    pw_input: CharGridInput,
     help_scroll: ScrollState,
     started_at: Option<Instant>,
 }
@@ -98,10 +86,7 @@ impl WifiConnectScreen {
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
             selected_net: None,
-            password: String::new(),
-            pw_row: 0,
-            pw_col: 0,
-            pw_uppercase: false,
+            pw_input: CharGridInput::new("", 64),
             help_scroll: ScrollState::new(help_capacity()),
             started_at: None,
         };
@@ -194,10 +179,7 @@ impl ToolScreen for WifiConnectScreen {
                         } else {
                             self.status = format!("Red: {}", net.ssid);
                             self.selected_net = Some(net);
-                            self.password.clear();
-                            self.pw_row = 0;
-                            self.pw_col = 0;
-                            self.pw_uppercase = false;
+                            self.pw_input = CharGridInput::new("", 64);
                             self.phase = Phase::Password;
                         }
                     } else {
@@ -217,78 +199,23 @@ impl ToolScreen for WifiConnectScreen {
                 Action::Back => Outcome::Close,
                 _ => Outcome::Stay,
             },
-            Phase::Password => match action {
-                Action::Up => {
-                    self.pw_row = (self.pw_row + PW_GRID.len() - 1) % PW_GRID.len();
-                    Outcome::Stay
-                }
-                Action::Down => {
-                    self.pw_row = (self.pw_row + 1) % PW_GRID.len();
-                    Outcome::Stay
-                }
-                Action::Left => {
-                    self.pw_col = (self.pw_col + PW_GRID[0].len() - 1) % PW_GRID[0].len();
-                    Outcome::Stay
-                }
-                Action::Right => {
-                    self.pw_col = (self.pw_col + 1) % PW_GRID[0].len();
-                    Outcome::Stay
-                }
-                Action::Open => {
-                    let key = PW_GRID[self.pw_row][self.pw_col];
-                    match key {
-                        "DEL" => {
-                            self.password.pop();
-                        }
-                        "OK" => {
-                            if let Some(net) = self.selected_net.clone() {
-                                let pw = self.password.clone();
-                                self.start_connect(net.ssid, Some(pw));
-                            } else {
-                                self.phase = Phase::List;
-                            }
-                        }
-                        "Aa" => {
-                            self.pw_uppercase = !self.pw_uppercase;
-                        }
-                        "SP" => {
-                            if self.password.len() < PW_MAX {
-                                self.password.push(' ');
-                            }
-                        }
-                        ch => {
-                            if self.password.len() < PW_MAX {
-                                let c = ch.chars().next().unwrap_or(' ');
-                                let c = if c.is_ascii_alphabetic() && self.pw_uppercase {
-                                    c.to_ascii_uppercase()
-                                } else {
-                                    c
-                                };
-                                self.password.push(c);
-                            }
+            Phase::Password => {
+                match self.pw_input.handle(action) {
+                    CharGridAction::Submit => {
+                        if let Some(net) = self.selected_net.clone() {
+                            let pw = self.pw_input.value.clone();
+                            self.start_connect(net.ssid, Some(pw));
+                        } else {
+                            self.phase = Phase::List;
                         }
                     }
-                    Outcome::Stay
-                }
-                Action::Start => {
-                    if let Some(net) = self.selected_net.clone() {
-                        let pw = self.password.clone();
-                        self.start_connect(net.ssid, Some(pw));
-                    } else {
+                    CharGridAction::Cancel => {
                         self.phase = Phase::List;
                     }
-                    Outcome::Stay
+                    CharGridAction::None => {}
                 }
-                Action::Back => {
-                    if !self.password.is_empty() {
-                        self.password.pop();
-                    } else {
-                        self.phase = Phase::List;
-                    }
-                    Outcome::Stay
-                }
-                _ => Outcome::Stay,
-            },
+                Outcome::Stay
+            }
             Phase::Working => {
                 if action == Action::Back {
                     self.stop_worker();
@@ -445,72 +372,14 @@ impl ToolScreen for WifiConnectScreen {
                 );
             }
             Phase::Password => {
-                canvas.fill_rect(8, 40, 304, 18, PANEL_COLOR);
-                canvas.stroke_rect(8, 40, 304, 18, GRID_COLOR);
-                let mut shown = self.password.clone();
-                if shown.len() < PW_MAX {
-                    shown.push('_');
-                }
-                canvas.draw_text_clipped(&shown, 12, 45, 296, ACCENT_COLOR, 1);
-
-                let cell_w = 26i32;
-                let cell_h = 16i32;
-                let grid_x = (SCREEN_WIDTH as i32 - cell_w * 8) / 2;
-                let grid_y = 64i32;
-                let row_spacing = 17i32;
-                for (ri, row) in PW_GRID.iter().enumerate() {
-                    for (ci, key) in row.iter().enumerate() {
-                        let x = grid_x + ci as i32 * cell_w;
-                        let y = grid_y + ri as i32 * row_spacing;
-                        let active = ri == self.pw_row && ci == self.pw_col;
-                        if active {
-                            canvas.fill_rect(x, y, cell_w - 2, cell_h, ACCENT_COLOR);
-                        } else {
-                            canvas.stroke_rect(x, y, cell_w - 2, cell_h, GRID_COLOR);
-                        }
-                        let label = match *key {
-                            "DEL" => "<-",
-                            "SP" => "SP",
-                            "Aa" => "Aa",
-                            k => k,
-                        };
-                        let upper_buf;
-                        let display = if self.pw_uppercase
-                            && label.len() == 1
-                            && label
-                                .chars()
-                                .next()
-                                .is_some_and(|c| c.is_ascii_alphabetic())
-                        {
-                            upper_buf = label.to_ascii_uppercase();
-                            upper_buf.as_str()
-                        } else {
-                            label
-                        };
-                        let color = if active {
-                            BG_COLOR
-                        } else if matches!(*key, "DEL" | "OK" | "Aa" | "SP") {
-                            ACCENT_COLOR
-                        } else {
-                            TEXT_COLOR
-                        };
-                        let lw = display.chars().count() as i32 * 8;
-                        canvas.draw_text(display, x + (cell_w - 2 - lw) / 2, y + 4, color, 1);
-                    }
-                }
-                let mode = if self.pw_uppercase {
-                    "MAYUS:ON"
-                } else {
-                    "MAYUS:OFF"
-                };
-                canvas.draw_text_clipped(
-                    &format!("A:sel START:conectar B:borrar [{mode}]"),
-                    8,
-                    CONTENT_BOTTOM - 10,
-                    304,
-                    MUTED_COLOR,
-                    1,
-                );
+                let ssid = self
+                    .selected_net
+                    .as_ref()
+                    .map(|n| n.ssid.as_str())
+                    .unwrap_or("");
+                let title = format!("Password: {ssid}");
+                self.pw_input
+                    .draw(canvas, &title, "A:sel START:conectar B:borrar");
             }
             Phase::Working => {
                 let elapsed = self.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);

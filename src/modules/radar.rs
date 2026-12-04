@@ -1,6 +1,7 @@
-//! ADS-B radar: tactical minimalist view around Asuncion, Paraguay.
+//! ADS-B/AIS radar: tactical map view with target selection and tracking.
 
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +16,7 @@ use crate::core::input::Action;
 use crate::core::logging;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::SystemStats;
+use crate::core::ui::{CharGridAction, CharGridInput};
 use crate::gfx::Canvas;
 use crate::theme::*;
 
@@ -28,30 +30,48 @@ const MAX_TARGETS: usize = 80;
 const TRAIL_LEN: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TargetType {
+enum Mode {
     Aircraft,
-    #[allow(dead_code)]
-    Vessel,
+    Ships,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Aircraft => "AVIONES",
+            Mode::Ships => "BARCOS",
+        }
+    }
+
+    fn short(self) -> &'static str {
+        match self {
+            Mode::Aircraft => "AIR",
+            Mode::Ships => "SEA",
+        }
+    }
+
+    fn toggle(self) -> Self {
+        match self {
+            Mode::Aircraft => Mode::Ships,
+            Mode::Ships => Mode::Aircraft,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct Target {
     id: String,
-    #[allow(dead_code)]
-    kind: TargetType,
+    kind: Mode,
     callsign: String,
     lat: f64,
     lon: f64,
     alt_ft: Option<i32>,
     speed_kt: Option<i32>,
     track_deg: Option<f32>,
-    #[allow(dead_code)]
-    last_seen: Instant,
     trail: Vec<(f64, f64)>,
 }
 
 struct ZoomLevel {
-    /// Pixels per degree of latitude/longitude (plate carree projection).
     px_per_deg: f64,
     label: &'static str,
 }
@@ -83,7 +103,6 @@ const ZOOMS: &[ZoomLevel] = &[
     },
 ];
 
-/// Half of the map viewport height in degrees (centre y=120, top=28).
 const VIEW_HALF_DEG: f64 = 92.0;
 
 #[derive(Deserialize)]
@@ -93,7 +112,6 @@ struct MapFile {
     polylines: Vec<Vec<[f64; 2]>>,
 }
 
-/// One polyline plus its bounding box, so far-away geometry is skipped.
 struct MapLine {
     points: Vec<[f64; 2]>,
     min_lat: f64,
@@ -125,8 +143,40 @@ impl MapLine {
 }
 
 enum WorkerMsg {
-    Targets(Vec<Target>),
-    Error(String),
+    Targets { mode: Mode, targets: Vec<Target> },
+    Error { mode: Mode, error: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuItem {
+    Mode,
+    NextTarget,
+    Search,
+    CenterHome,
+    ClearTrack,
+    Close,
+}
+
+impl MenuItem {
+    const ALL: [MenuItem; 6] = [
+        MenuItem::Mode,
+        MenuItem::NextTarget,
+        MenuItem::Search,
+        MenuItem::CenterHome,
+        MenuItem::ClearTrack,
+        MenuItem::Close,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            MenuItem::Mode => "MODO AIR/SEA",
+            MenuItem::NextTarget => "SIGUIENTE TARGET",
+            MenuItem::Search => "BUSCAR MATRICULA",
+            MenuItem::CenterHome => "CENTRAR ASUNCION",
+            MenuItem::ClearTrack => "LIMPIAR SEGUIMIENTO",
+            MenuItem::Close => "CERRAR",
+        }
+    }
 }
 
 pub struct RadarScreen {
@@ -134,14 +184,19 @@ pub struct RadarScreen {
     center_lat: f64,
     center_lon: f64,
     zoom_idx: usize,
+    mode: Mode,
     targets: Vec<Target>,
     locked_target: Option<String>,
+    search_query: String,
+    search_input: Option<CharGridInput>,
+    menu_open: bool,
+    menu_idx: usize,
     status: String,
     last_fetch: Option<Instant>,
     rx: Option<Receiver<WorkerMsg>>,
     fetching: bool,
     map_lines: Vec<MapLine>,
-    // Reused scratch to avoid alloc in draw
+    dept_lines: Vec<MapLine>,
     draw_buf: String,
 }
 
@@ -149,19 +204,23 @@ impl RadarScreen {
     pub fn new(root: &Path) -> Self {
         let mut s = Self {
             root: root.to_path_buf(),
-            // The world overview starts centred on 0,0 so every continent is
-            // visible; zooming in jumps to the Asuncion radar area.
             center_lat: 0.0,
             center_lon: 0.0,
             zoom_idx: 0,
+            mode: Mode::Aircraft,
             targets: Vec::new(),
             locked_target: None,
+            search_query: String::new(),
+            search_input: None,
+            menu_open: false,
+            menu_idx: 0,
             status: "Iniciando radar...".to_string(),
             last_fetch: None,
             rx: None,
             fetching: false,
             map_lines: Vec::new(),
-            draw_buf: String::with_capacity(48),
+            dept_lines: Vec::new(),
+            draw_buf: String::with_capacity(64),
         };
         s.load_map();
         s.spawn_fetch();
@@ -169,8 +228,6 @@ impl RadarScreen {
     }
 
     fn load_map(&mut self) {
-        // World coastlines/borders are the base layer; the local river keeps
-        // the close-range view useful because Asuncion is inland.
         for file in ["world.json", "rio_paraguay.json"] {
             let path = self.root.join("assets").join("map").join(file);
             let Ok(data) = fs::read_to_string(path) else {
@@ -186,8 +243,22 @@ impl RadarScreen {
                     .map(MapLine::new),
             );
         }
+        let dept_path = self
+            .root
+            .join("assets")
+            .join("map")
+            .join("paraguay_departamentos.json");
+        if let Ok(data) = fs::read_to_string(dept_path) {
+            if let Ok(map) = serde_json::from_str::<MapFile>(&data) {
+                self.dept_lines.extend(
+                    map.polylines
+                        .into_iter()
+                        .filter(|line| line.len() >= 2)
+                        .map(MapLine::new),
+                );
+            }
+        }
         if self.map_lines.is_empty() {
-            // Minimal embedded fallback so the radar never renders empty.
             self.map_lines.push(MapLine::new(vec![
                 [-25.1800, -57.6200],
                 [-25.2400, -57.6000],
@@ -210,27 +281,22 @@ impl RadarScreen {
         self.last_fetch = Some(Instant::now());
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        // The world overview is only context; keep receiving traffic around
-        // the radar's home area instead of the middle of the Atlantic.
-        let (lat, lon) = if self.zoom_idx == 0 {
-            (CENTER_LAT, CENTER_LON)
-        } else {
-            (self.center_lat, self.center_lon)
-        };
-        // Public ADS-B feeds reject very large radius requests; the map itself
-        // still shows the whole world, the feed covers the surrounding area.
+        let (lat, lon) = (self.center_lat, self.center_lon);
         let dist_nm = (((self.radius_km() * 1.2) / 1.852).ceil() as i32).clamp(10, 250);
+        let mode = self.mode;
         thread::Builder::new()
             .name("radar-fetch".into())
             .spawn(move || {
-                let msg = fetch_adsb(lat, lon, dist_nm);
+                let msg = match mode {
+                    Mode::Aircraft => fetch_adsb(lat, lon, dist_nm),
+                    Mode::Ships => fetch_ships(lat, lon, dist_nm),
+                };
                 let _ = tx.send(msg);
             })
             .ok();
     }
 
     fn pan(&mut self, dx: f64, dy: f64) {
-        // Move a fraction of the visible height per press, in degrees.
         let step_deg = (VIEW_HALF_DEG / ZOOMS[self.zoom_idx].px_per_deg) / 6.0;
         let dlat = dy * step_deg;
         let dlon = dx * step_deg;
@@ -245,8 +311,6 @@ impl RadarScreen {
         }
         let x = 160.0 + (lon - self.center_lon) * scale;
         let y = 120.0 - (lat - self.center_lat) * scale;
-        // Callers clip; returning far-away points lets a segment that crosses
-        // the viewport still be drawn instead of being discarded whole.
         Some((x.round() as i32, y.round() as i32))
     }
 
@@ -262,9 +326,24 @@ impl RadarScreen {
         )
     }
 
+    fn filtered_targets(&self) -> Vec<&Target> {
+        let q = self.search_query.trim().to_ascii_uppercase();
+        self.targets
+            .iter()
+            .filter(|t| t.kind == self.mode)
+            .filter(|t| {
+                if q.is_empty() {
+                    return true;
+                }
+                t.callsign.to_ascii_uppercase().contains(&q)
+                    || t.id.to_ascii_uppercase().contains(&q)
+            })
+            .collect()
+    }
+
     fn nearest_to_center(&self) -> Option<String> {
         let mut best: Option<(i32, String)> = None;
-        for t in &self.targets {
+        for t in self.filtered_targets() {
             if let Some((x, y)) = self.project(t.lat, t.lon) {
                 let dx = x - 160;
                 let dy = y - 120;
@@ -277,20 +356,129 @@ impl RadarScreen {
         best.map(|(_, id)| id)
     }
 
+    fn select_next_target(&mut self) {
+        let ids: Vec<String> = self
+            .filtered_targets()
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        if ids.is_empty() {
+            self.locked_target = None;
+            self.status = "Sin targets para seleccionar".to_string();
+            return;
+        }
+        let next = match self.locked_target.as_deref() {
+            Some(cur) => ids
+                .iter()
+                .position(|id| id == cur)
+                .map(|i| (i + 1) % ids.len())
+                .unwrap_or(0),
+            None => 0,
+        };
+        self.locked_target = ids.get(next).cloned();
+    }
+
     fn locked_target_ref(&self) -> Option<&Target> {
         let id = self.locked_target.as_deref()?;
         self.targets.iter().find(|t| t.id == id)
     }
 }
-
 impl ToolScreen for RadarScreen {
     fn title(&self) -> &str {
         "RADAR"
     }
 
     fn handle(&mut self, action: Action, _processes: &mut ProcessManager) -> Outcome {
+        if let Some(input) = self.search_input.as_mut() {
+            match input.handle(action) {
+                CharGridAction::Submit => {
+                    self.search_query = input.value.trim().to_ascii_uppercase();
+                    self.search_input = None;
+                    if !self.search_query.is_empty() {
+                        self.locked_target = self.nearest_to_center();
+                        self.status = format!("Filtro: {}", self.search_query);
+                    } else {
+                        self.status = "Filtro limpiado".to_string();
+                    }
+                }
+                CharGridAction::Cancel => {
+                    self.search_input = None;
+                }
+                CharGridAction::None => {}
+            }
+            return Outcome::Stay;
+        }
+
+        if self.menu_open {
+            match action {
+                Action::Back => {
+                    self.menu_open = false;
+                }
+                Action::Up => {
+                    if self.menu_idx == 0 {
+                        self.menu_idx = MenuItem::ALL.len() - 1;
+                    } else {
+                        self.menu_idx -= 1;
+                    }
+                }
+                Action::Down => {
+                    self.menu_idx = (self.menu_idx + 1) % MenuItem::ALL.len();
+                }
+                Action::Open | Action::Start => {
+                    let item = MenuItem::ALL[self.menu_idx];
+                    match item {
+                        MenuItem::Mode => {
+                            self.mode = self.mode.toggle();
+                            self.locked_target = None;
+                            self.targets.clear();
+                            self.status = format!("Modo: {}", self.mode.label());
+                            self.menu_open = false;
+                            self.spawn_fetch();
+                        }
+                        MenuItem::NextTarget => {
+                            self.select_next_target();
+                            self.menu_open = false;
+                        }
+                        MenuItem::Search => {
+                            self.search_input = Some(CharGridInput::new(&self.search_query, 16));
+                            self.menu_open = false;
+                        }
+                        MenuItem::CenterHome => {
+                            self.center_lat = CENTER_LAT;
+                            self.center_lon = CENTER_LON;
+                            self.status = "Centrado en Asuncion".to_string();
+                            self.menu_open = false;
+                            self.spawn_fetch();
+                        }
+                        MenuItem::ClearTrack => {
+                            self.locked_target = None;
+                            self.search_query.clear();
+                            self.status = "Seguimiento limpiado".to_string();
+                            self.menu_open = false;
+                        }
+                        MenuItem::Close => {
+                            self.menu_open = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return Outcome::Stay;
+        }
+
         match action {
-            Action::Back => Outcome::Close,
+            Action::Back => {
+                if self.locked_target.is_some() {
+                    self.locked_target = None;
+                    Outcome::Stay
+                } else if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.status = "Filtro limpiado".to_string();
+                    Outcome::Stay
+                } else {
+                    Outcome::Close
+                }
+            }
             Action::Up => {
                 self.pan(0.0, 1.0);
                 Outcome::Stay
@@ -309,8 +497,7 @@ impl ToolScreen for RadarScreen {
             }
             Action::Open => {
                 self.zoom_idx = (self.zoom_idx + 1) % ZOOMS.len();
-                if self.zoom_idx == 1 {
-                    // Leaving the world overview: focus the local radar area.
+                if self.zoom_idx == 1 && (self.center_lat == 0.0 && self.center_lon == 0.0) {
                     self.center_lat = CENTER_LAT;
                     self.center_lon = CENTER_LON;
                 } else if self.zoom_idx == 0 {
@@ -320,11 +507,8 @@ impl ToolScreen for RadarScreen {
                 Outcome::Stay
             }
             Action::Start => {
-                if self.locked_target.is_some() {
-                    self.locked_target = None;
-                } else {
-                    self.locked_target = self.nearest_to_center();
-                }
+                self.menu_open = true;
+                self.menu_idx = 0;
                 Outcome::Stay
             }
             _ => Outcome::Stay,
@@ -332,33 +516,52 @@ impl ToolScreen for RadarScreen {
     }
 
     fn sync(&mut self, _processes: &mut ProcessManager) {
-        // Receive worker results
         if let Some(rx) = self.rx.as_ref() {
             match rx.try_recv() {
-                Ok(WorkerMsg::Targets(mut new_targets)) => {
-                    // merge trails
-                    for nt in &mut new_targets {
-                        if let Some(old) = self.targets.iter().find(|t| t.id == nt.id) {
-                            nt.trail = old.trail.clone();
-                            let last = nt.trail.last().copied();
-                            if last != Some((nt.lat, nt.lon)) {
-                                nt.trail.push((nt.lat, nt.lon));
-                                if nt.trail.len() > TRAIL_LEN {
-                                    nt.trail.remove(0);
+                Ok(WorkerMsg::Targets {
+                    mode,
+                    targets: mut new_targets,
+                }) => {
+                    if mode == self.mode {
+                        for nt in &mut new_targets {
+                            if let Some(old) = self.targets.iter().find(|t| t.id == nt.id) {
+                                nt.trail = old.trail.clone();
+                                let last = nt.trail.last().copied();
+                                if last != Some((nt.lat, nt.lon)) {
+                                    nt.trail.push((nt.lat, nt.lon));
+                                    if nt.trail.len() > TRAIL_LEN {
+                                        let drop = nt.trail.len() - TRAIL_LEN;
+                                        nt.trail.drain(0..drop);
+                                    }
                                 }
+                            } else {
+                                nt.trail.push((nt.lat, nt.lon));
                             }
-                        } else {
-                            nt.trail.push((nt.lat, nt.lon));
+                        }
+                        self.targets = new_targets;
+                        if self.status.starts_with("Iniciando")
+                            || self.status.starts_with("adsb:")
+                            || self.status.starts_with("ais:")
+                            || self.status.starts_with("parse")
+                            || self.status.starts_with("Modo:")
+                        {
+                            self.status.clear();
+                        }
+                        if self.targets.is_empty() && self.search_query.is_empty() {
+                            self.status = match self.mode {
+                                Mode::Aircraft => "Sin aviones en esta zona".to_string(),
+                                Mode::Ships => "Sin barcos / fuente AIS no disponible".to_string(),
+                            };
                         }
                     }
-                    self.targets = new_targets;
-                    self.status.clear();
                     self.fetching = false;
                     self.rx = None;
                 }
-                Ok(WorkerMsg::Error(err)) => {
-                    logging::event("WARN", "radar", &err);
-                    self.status = err;
+                Ok(WorkerMsg::Error { mode, error }) => {
+                    if mode == self.mode {
+                        logging::event("WARN", "radar", &error);
+                        self.status = error;
+                    }
                     self.fetching = false;
                     self.rx = None;
                 }
@@ -369,7 +572,7 @@ impl ToolScreen for RadarScreen {
                 }
             }
         }
-        // Drop a lock whose aircraft is no longer present.
+
         let lock_missing = self
             .locked_target
             .as_deref()
@@ -378,7 +581,7 @@ impl ToolScreen for RadarScreen {
         if lock_missing {
             self.locked_target = None;
         }
-        // Periodic fetch
+
         let due = self
             .last_fetch
             .map(|t| t.elapsed() >= FETCH_INTERVAL)
@@ -398,18 +601,20 @@ impl ToolScreen for RadarScreen {
         );
 
         self.draw_map(canvas);
-        self.draw_rings(canvas);
         self.draw_crosshair(canvas);
         self.draw_targets(canvas);
         self.draw_hud(canvas);
+        self.draw_menu(canvas);
+        self.draw_search(canvas);
     }
 
     fn close(&mut self, _processes: &mut ProcessManager) {
         self.rx = None;
         self.fetching = false;
+        self.menu_open = false;
+        self.search_input = None;
     }
 }
-
 impl RadarScreen {
     fn draw_map(&self, canvas: &mut Canvas) {
         let color = rgb(70, 130, 170);
@@ -429,7 +634,6 @@ impl RadarScreen {
             for pt in &line.points {
                 let cur = self.project(pt[0], pt[1]);
                 if let (Some((plon, x0, y0)), Some((x1, y1))) = (prev, cur) {
-                    // Skip antimeridian wrap streaks.
                     if (pt[1] - plon).abs() <= 180.0 && (x0, y0) != (x1, y1) {
                         draw_clipped_line(canvas, x0, y0, x1, y1, color);
                     }
@@ -439,16 +643,31 @@ impl RadarScreen {
                 }
             }
         }
-    }
 
-    fn draw_rings(&self, canvas: &mut Canvas) {
-        let ring_color = rgb(55, 55, 55);
-        let scale = ZOOMS[self.zoom_idx].px_per_deg;
-        for frac in [0.33f64, 0.66, 1.0] {
-            let r_px = (90.0 * frac) as i32;
-            draw_circle(canvas, 160, 120, r_px, ring_color);
-            let km = ((r_px as f64 / scale) * 110.574) as i32;
-            self_draw_km_label(canvas, 160 + r_px + 2, 118, km);
+        // Departmental divisions (Paraguay) - visible when zoomed in enough.
+        if self.zoom_idx >= 2 {
+            let dept_color = rgb(90, 95, 60);
+            for line in &self.dept_lines {
+                if line.max_lat < min_lat
+                    || line.min_lat > max_lat
+                    || line.max_lon < min_lon
+                    || line.min_lon > max_lon
+                {
+                    continue;
+                }
+                let mut prev: Option<(f64, i32, i32)> = None;
+                for pt in &line.points {
+                    let cur = self.project(pt[0], pt[1]);
+                    if let (Some((plon, x0, y0)), Some((x1, y1))) = (prev, cur) {
+                        if (pt[1] - plon).abs() <= 180.0 && (x0, y0) != (x1, y1) {
+                            draw_clipped_line(canvas, x0, y0, x1, y1, dept_color);
+                        }
+                    }
+                    if let Some((x, y)) = cur {
+                        prev = Some((pt[1], x, y));
+                    }
+                }
+            }
         }
     }
 
@@ -459,7 +678,6 @@ impl RadarScreen {
         canvas.line(160, 120 - 8, 160, 120 - 2, c);
         canvas.line(160, 120 + 2, 160, 120 + 8, c);
         canvas.set_pixel(160, 120, ACCENT_COLOR);
-        // In the world overview mark the home radar area (Asuncion).
         if self.zoom_idx == 0 {
             if let Some((x, y)) = self.project(CENTER_LAT, CENTER_LON) {
                 if (CONTENT_TOP..CONTENT_BOTTOM).contains(&y) {
@@ -471,7 +689,17 @@ impl RadarScreen {
 
     fn draw_targets(&mut self, canvas: &mut Canvas) {
         let locked = self.locked_target.clone();
+        let query = self.search_query.trim().to_ascii_uppercase();
         for t in &self.targets {
+            if t.kind != self.mode {
+                continue;
+            }
+            if !query.is_empty()
+                && !t.callsign.to_ascii_uppercase().contains(&query)
+                && !t.id.to_ascii_uppercase().contains(&query)
+            {
+                continue;
+            }
             let is_locked = locked.as_deref() == Some(t.id.as_str());
             if locked.is_some() && !is_locked {
                 continue;
@@ -483,7 +711,6 @@ impl RadarScreen {
                 continue;
             }
 
-            // trail
             if is_locked && t.trail.len() > 1 {
                 let mut prev = None;
                 for p in &t.trail {
@@ -497,6 +724,8 @@ impl RadarScreen {
 
             let color = if is_locked {
                 ACCENT_COLOR
+            } else if self.mode == Mode::Ships {
+                rgb(90, 200, 255)
             } else {
                 rgb(255, 180, 60)
             };
@@ -504,21 +733,28 @@ impl RadarScreen {
 
             if !is_locked {
                 self.draw_buf.clear();
-                use std::fmt::Write as _;
                 let cs = if t.callsign.is_empty() {
-                    &t.id[..t.id.len().min(4)]
+                    let end = t.id.len().min(5);
+                    &t.id[..end]
                 } else {
-                    &t.callsign[..t.callsign.len().min(6)]
+                    let end = t.callsign.len().min(7);
+                    &t.callsign[..end]
                 };
                 let _ = write!(self.draw_buf, "{}", cs);
                 if y - 8 >= CONTENT_TOP {
-                    canvas.draw_text_clipped(&self.draw_buf, x + 5, y - 8, 60, TEXT_COLOR, 1);
+                    canvas.draw_text_clipped(&self.draw_buf, x + 5, y - 8, 70, TEXT_COLOR, 1);
                 }
                 if let Some(alt) = t.alt_ft {
                     if (CONTENT_TOP..CONTENT_BOTTOM - 8).contains(&y) {
                         self.draw_buf.clear();
                         let _ = write!(self.draw_buf, "{}ft", alt);
-                        canvas.draw_text_clipped(&self.draw_buf, x + 5, y, 50, MUTED_COLOR, 1);
+                        canvas.draw_text_clipped(&self.draw_buf, x + 5, y, 55, MUTED_COLOR, 1);
+                    }
+                } else if let Some(spd) = t.speed_kt {
+                    if (CONTENT_TOP..CONTENT_BOTTOM - 8).contains(&y) {
+                        self.draw_buf.clear();
+                        let _ = write!(self.draw_buf, "{}kt", spd);
+                        canvas.draw_text_clipped(&self.draw_buf, x + 5, y, 55, MUTED_COLOR, 1);
                     }
                 }
             }
@@ -526,24 +762,55 @@ impl RadarScreen {
     }
 
     fn draw_hud(&mut self, canvas: &mut Canvas) {
-        // top-left info
+        // top bar
+        canvas.fill_rect(0, CONTENT_TOP, SCREEN_WIDTH as i32, 10, BG_COLOR);
         self.draw_buf.clear();
-        use std::fmt::Write as _;
         let shown = if self.locked_target.is_some() {
             1
         } else {
-            self.targets.len().min(MAX_TARGETS)
+            self.filtered_targets().len().min(MAX_TARGETS)
         };
+        let mode = self.mode.short();
         let _ = write!(
             self.draw_buf,
-            "ZOOM {} TGT {}",
-            ZOOMS[self.zoom_idx].label, shown
+            "MODO:{} Z:{} TGT:{}",
+            mode, ZOOMS[self.zoom_idx].label, shown
         );
-        canvas.fill_rect(0, CONTENT_TOP, 150, 10, BG_COLOR);
-        canvas.draw_text_clipped(&self.draw_buf, 4, CONTENT_TOP + 1, 146, ACCENT_COLOR, 1);
+        canvas.draw_text_clipped(&self.draw_buf, 4, CONTENT_TOP + 1, 220, ACCENT_COLOR, 1);
 
-        if !self.status.is_empty() && self.locked_target.is_none() {
-            canvas.draw_text_clipped(&self.status, 4, CONTENT_BOTTOM - 10, 312, ACCENT_COLOR, 1);
+        // mode selector always visible (right side)
+        let mode_label = self.mode.label();
+        let mx = SCREEN_WIDTH as i32 - (mode_label.len() as i32 * 6) - 4;
+        canvas.fill_rect(
+            mx - 2,
+            CONTENT_TOP,
+            SCREEN_WIDTH as i32 - mx + 2,
+            10,
+            PANEL_COLOR,
+        );
+        canvas.draw_text_clipped(mode_label, mx, CONTENT_TOP + 1, 80, TEXT_COLOR, 1);
+
+        // status line
+        if !self.status.is_empty()
+            && self.locked_target.is_none()
+            && !self.menu_open
+            && self.search_input.is_none()
+        {
+            canvas.draw_text_clipped(&self.status, 4, CONTENT_BOTTOM - 10, 312, MUTED_COLOR, 1);
+        }
+
+        // search indicator
+        if !self.search_query.is_empty() && self.search_input.is_none() {
+            self.draw_buf.clear();
+            let _ = write!(self.draw_buf, "BUSQ:{}", self.search_query);
+            canvas.draw_text_clipped(
+                &self.draw_buf,
+                4,
+                CONTENT_TOP + 12,
+                150,
+                rgb(120, 200, 120),
+                1,
+            );
         }
 
         // lock-on bottom bar
@@ -575,11 +842,60 @@ impl RadarScreen {
             self.draw_buf.clear();
             let _ = write!(
                 self.draw_buf,
-                "LOCK {} ALT:{}ft SPD:{}kt TRK:{}deg",
+                "LOCK {} ALT:{} SPD:{} TRK:{}",
                 cs, alt, spd, trk
             );
             canvas.draw_text_clipped(&self.draw_buf, 4, CONTENT_BOTTOM - 11, 312, TEXT_COLOR, 1);
         }
+    }
+
+    fn draw_menu(&self, canvas: &mut Canvas) {
+        if !self.menu_open {
+            return;
+        }
+        let x = 36;
+        let y = CONTENT_TOP + 20;
+        let w = 248;
+        let item_h = 14;
+        let h = (MenuItem::ALL.len() as i32) * item_h + 18;
+        canvas.fill_rect(x, y, w, h, PANEL_COLOR);
+        canvas.stroke_rect(x, y, w, h, ACCENT_COLOR);
+        canvas.draw_text_clipped("RADAR / OPCIONES", x + 8, y + 4, w - 16, ACCENT_COLOR, 1);
+        for (i, item) in MenuItem::ALL.iter().enumerate() {
+            let iy = y + 14 + (i as i32) * item_h;
+            let selected = i == self.menu_idx;
+            if selected {
+                canvas.fill_rect(x + 4, iy - 1, w - 8, item_h - 1, rgb(50, 50, 50));
+            }
+            let mut label = String::new();
+            let _ = write!(label, "{}", item.label());
+            if matches!(item, MenuItem::Mode) {
+                label.clear();
+                let _ = write!(label, "MODO: {}", self.mode.label());
+            }
+            if selected {
+                canvas.draw_text_clipped(">", x + 8, iy, 10, ACCENT_COLOR, 1);
+            }
+            canvas.draw_text_clipped(
+                &label,
+                x + 18,
+                iy,
+                w - 26,
+                if selected { TEXT_COLOR } else { MUTED_COLOR },
+                1,
+            );
+        }
+    }
+
+    fn draw_search(&self, canvas: &mut Canvas) {
+        let Some(input) = self.search_input.as_ref() else {
+            return;
+        };
+        input.draw(
+            canvas,
+            "BUSCAR MATRICULA / CALLSIGN",
+            "A:sel START:buscar B:borrar",
+        );
     }
 }
 
@@ -593,16 +909,11 @@ fn draw_clipped_line(canvas: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, co
     let max_x = SCREEN_WIDTH as i32 - 1;
     let min_y = CONTENT_TOP;
     let max_y = CONTENT_BOTTOM - 1;
-    // Cohen-Sutherland clip: avoids walking thousands of pixels for a segment
-    // that starts far outside the viewport (common on the world map).
     let mut codes = [
         out_code(x0, y0, max_x, min_y, max_y),
         out_code(x1, y1, max_x, min_y, max_y),
     ];
-    let mut x0 = x0;
-    let mut y0 = y0;
-    let mut x1 = x1;
-    let mut y1 = y1;
+    let (mut x0, mut y0, mut x1, mut y1) = (x0, y0, x1, y1);
     loop {
         if codes[0] == 0 && codes[1] == 0 {
             break;
@@ -681,50 +992,6 @@ fn out_code(x: i32, y: i32, max_x: i32, min_y: i32, max_y: i32) -> u8 {
     code
 }
 
-fn draw_circle(canvas: &mut Canvas, cx: i32, cy: i32, r: i32, color: Color) {
-    let mut x = r;
-    let mut y = 0;
-    let mut err = 1 - x;
-    while x >= y {
-        plot_circle_points(canvas, cx, cy, x, y, color);
-        y += 1;
-        if err < 0 {
-            err += 2 * y + 1;
-        } else {
-            x -= 1;
-            err += 2 * (y - x) + 1;
-        }
-    }
-}
-
-fn plot_circle_points(canvas: &mut Canvas, cx: i32, cy: i32, x: i32, y: i32, color: Color) {
-    for (px, py) in [
-        (cx + x, cy + y),
-        (cx + y, cy + x),
-        (cx - y, cy + x),
-        (cx - x, cy + y),
-        (cx - x, cy - y),
-        (cx - y, cy - x),
-        (cx + y, cy - x),
-        (cx + x, cy - y),
-    ] {
-        if (CONTENT_TOP..CONTENT_BOTTOM).contains(&py) {
-            canvas.set_pixel(px, py, color);
-        }
-    }
-}
-
-fn self_draw_km_label(canvas: &mut Canvas, x: i32, y: i32, km: i32) {
-    let mut buf = String::with_capacity(8);
-    use std::fmt::Write as _;
-    if km >= 1000 {
-        let _ = write!(buf, "{}K", (km as f64 / 1000.0).round() as i32);
-    } else {
-        let _ = write!(buf, "{}km", km);
-    }
-    canvas.draw_text_clipped(&buf, x, y, 40, rgb(90, 90, 90), 1);
-}
-
 fn draw_target_icon(canvas: &mut Canvas, x: i32, y: i32, track_deg: f32, color: Color) {
     let rad = (track_deg as f64) * PI / 180.0;
     let (s, c) = rad.sin_cos();
@@ -742,7 +1009,6 @@ fn draw_target_icon(canvas: &mut Canvas, x: i32, y: i32, track_deg: f32, color: 
 }
 
 fn fetch_adsb(lat: f64, lon: f64, dist_nm: i32) -> WorkerMsg {
-    // adsb.lol and adsb.fi expose the same fields under different root keys.
     let urls = [
         format!("https://adsb.lol/v2/lat/{lat:.4}/lon/{lon:.4}/dist/{dist_nm}"),
         format!("https://opendata.adsb.fi/api/v2/lat/{lat:.4}/lon/{lon:.4}/dist/{dist_nm}"),
@@ -753,18 +1019,56 @@ fn fetch_adsb(lat: f64, lon: f64, dist_nm: i32) -> WorkerMsg {
         match fetch_url(url) {
             Ok(body) => match parse_adsb(&body) {
                 Ok(targets) if targets.is_empty() => {
-                    // One feed may have no coverage; try the next before giving up.
                     empty_result.get_or_insert(targets);
                 }
-                Ok(targets) => return WorkerMsg::Targets(targets),
+                Ok(targets) => {
+                    return WorkerMsg::Targets {
+                        mode: Mode::Aircraft,
+                        targets,
+                    }
+                }
                 Err(e) => last_error = format!("parse: {e}"),
             },
             Err(e) => last_error = e,
         }
     }
     match empty_result {
-        Some(targets) => WorkerMsg::Targets(targets),
-        None => WorkerMsg::Error(last_error),
+        Some(targets) => WorkerMsg::Targets {
+            mode: Mode::Aircraft,
+            targets,
+        },
+        None => WorkerMsg::Error {
+            mode: Mode::Aircraft,
+            error: last_error,
+        },
+    }
+}
+
+fn fetch_ships(lat: f64, lon: f64, dist_nm: i32) -> WorkerMsg {
+    // Open Waters AIS snapshot (GeoJSON). Anonymous access allows bbox <= 100 sq deg.
+    let delta = ((dist_nm as f64) / 60.0).max(0.1);
+    let lamin = (lat - delta).clamp(-85.0, 85.0);
+    let lamax = (lat + delta).clamp(-85.0, 85.0);
+    let lomin = (lon - delta).clamp(-180.0, 180.0);
+    let lomax = (lon + delta).clamp(-180.0, 180.0);
+    let url = format!(
+        "https://ais.openwaters.io/v1/vessels?bbox={lamin:.4},{lomin:.4},{lamax:.4},{lomax:.4}&max_age=30m"
+    );
+    match fetch_url(&url) {
+        Ok(body) => match parse_openwaters_vessels(&body) {
+            Ok(targets) => WorkerMsg::Targets {
+                mode: Mode::Ships,
+                targets,
+            },
+            Err(e) => WorkerMsg::Error {
+                mode: Mode::Ships,
+                error: format!("ais: {e}"),
+            },
+        },
+        Err(e) => WorkerMsg::Error {
+            mode: Mode::Ships,
+            error: format!("ais: {e}"),
+        },
     }
 }
 
@@ -775,7 +1079,7 @@ fn fetch_url(url: &str) -> Result<String, String> {
             "-m",
             FETCH_TIMEOUT_SECS,
             "-A",
-            "HunterZero/0.2",
+            "HunterZero/0.2 (https://github.com/openwatersio; local-radar)",
             "-H",
             "Accept: application/json",
             url,
@@ -785,18 +1089,18 @@ fn fetch_url(url: &str) -> Result<String, String> {
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
-            "adsb: {}",
+            "http: {}",
             err.trim().chars().take(60).collect::<String>()
         ));
     }
     let body = String::from_utf8_lossy(&out.stdout);
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        return Err("adsb: respuesta vacia".to_string());
+        return Err("http: respuesta vacia".to_string());
     }
-    if !trimmed.starts_with('{') {
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
         return Err(format!(
-            "adsb: {}",
+            "http: {}",
             trimmed.chars().take(60).collect::<String>()
         ));
     }
@@ -838,14 +1142,80 @@ fn parse_adsb(body: &str) -> Result<Vec<Target>, String> {
         let track = item.get("track").and_then(|x| x.as_f64()).map(|v| v as f32);
         targets.push(Target {
             id: hex,
-            kind: TargetType::Aircraft,
+            kind: Mode::Aircraft,
             callsign: flight,
             lat,
             lon,
             alt_ft,
             speed_kt: gs,
             track_deg: track,
-            last_seen: Instant::now(),
+            trail: Vec::new(),
+        });
+    }
+    Ok(targets)
+}
+
+fn parse_openwaters_vessels(body: &str) -> Result<Vec<Target>, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let features = v
+        .get("features")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut targets = Vec::new();
+    for item in features.iter().take(MAX_TARGETS) {
+        let props = item.get("properties").cloned().unwrap_or(Value::Null);
+        let (lon, lat) = match item
+            .get("geometry")
+            .and_then(|g| g.get("coordinates"))
+            .and_then(|c| c.as_array())
+        {
+            Some(coords) => {
+                let lon = coords.first().and_then(|x| x.as_f64());
+                let lat = coords.get(1).and_then(|x| x.as_f64());
+                match (lat, lon) {
+                    (Some(a), Some(o)) => (a, o),
+                    _ => continue,
+                }
+            }
+            None => continue,
+        };
+        let mmsi = props
+            .get("mmsi")
+            .map(|x| x.to_string().trim_matches('"').to_string())
+            .unwrap_or_default();
+        let name = props
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let id = if !mmsi.is_empty() {
+            mmsi.clone()
+        } else if !name.is_empty() {
+            name.clone()
+        } else {
+            continue;
+        };
+        let callsign = if !name.is_empty() { name } else { mmsi };
+        let sog = props
+            .get("sog")
+            .and_then(|x| x.as_f64())
+            .map(|v| v.round() as i32);
+        let cog = props
+            .get("cog")
+            .and_then(|x| x.as_f64())
+            .or_else(|| props.get("heading").and_then(|x| x.as_f64()))
+            .map(|v| v as f32);
+        targets.push(Target {
+            id,
+            kind: Mode::Ships,
+            callsign,
+            lat,
+            lon,
+            alt_ft: None,
+            speed_kt: sog,
+            track_deg: cog,
             trail: Vec::new(),
         });
     }
@@ -889,5 +1259,20 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].callsign, "TEST02");
         assert_eq!(t[0].alt_ft, Some(10000));
+    }
+
+    #[test]
+    fn search_input_normalizes() {
+        let input = CharGridInput::new(" zP  ", 16);
+        assert_eq!(input.value.trim().to_ascii_uppercase(), "ZP");
+    }
+
+    #[test]
+    fn parse_openwaters_vessels_sample() {
+        let body = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-57.6,-25.2]},"properties":{"mmsi":123456789,"name":"TEST SHIP","sog":10.2,"cog":90.0}}]}"#;
+        let t = parse_openwaters_vessels(body).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].callsign, "TEST SHIP");
+        assert_eq!(t[0].speed_kt, Some(10));
     }
 }

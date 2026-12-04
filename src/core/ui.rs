@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use crate::core::font;
 use crate::core::input::Action;
 use crate::core::system_stats::SystemStats;
-use crate::core::validation::{normalize_hostname, normalize_mac};
+use crate::core::validation::normalize_mac;
 use crate::gfx::{wrap_text, Canvas};
 use crate::theme::*;
 
@@ -832,152 +832,180 @@ impl MacEditor {
 // Hostname editor
 // ---------------------------------------------------------------------------
 
-const HOSTNAME_GRID: [[&str; 8]; 5] = [
-    ["A", "B", "C", "D", "E", "F", "G", "H"],
-    ["I", "J", "K", "L", "M", "N", "O", "P"],
-    ["Q", "R", "S", "T", "U", "V", "W", "X"],
-    ["Y", "Z", "0", "1", "2", "3", "4", "5"],
-    ["6", "7", "8", "9", "-", ".", "DEL", "OK"],
-];
-const HOSTNAME_MAX: usize = 24;
+// ---------------------------------------------------------------------------
+// Character matrix input (reusable for WiFi password, matricula search, etc.)
+// ---------------------------------------------------------------------------
 
-pub struct HostnameEditor {
-    characters: Vec<char>,
-    saved: Vec<char>,
-    row: usize,
-    column: usize,
-    notice: String,
+pub const CHAR_GRID: [[&str; 8]; 8] = [
+    ["a", "b", "c", "d", "e", "f", "g", "h"],
+    ["i", "j", "k", "l", "m", "n", "o", "p"],
+    ["q", "r", "s", "t", "u", "v", "w", "x"],
+    ["y", "z", "0", "1", "2", "3", "4", "5"],
+    ["6", "7", "8", "9", ".", ",", ":", ";"],
+    ["-", "_", "=", "+", "!", "@", "#", "$"],
+    ["%", "^", "&", "*", "(", ")", "[", "]"],
+    ["{", "}", "/", "?", "Aa", "SP", "DEL", "OK"],
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharGridAction {
+    None,
+    Submit,
+    Cancel,
 }
 
-impl HostnameEditor {
-    pub fn new(hostname: &str) -> Self {
-        let initial = normalize_hostname(hostname).unwrap_or_else(|_| "example.com".to_string());
-        let characters: Vec<char> = initial.chars().collect();
+pub struct CharGridInput {
+    pub value: String,
+    pub row: usize,
+    pub col: usize,
+    pub uppercase: bool,
+    pub max_len: usize,
+}
+
+impl CharGridInput {
+    pub fn new(value: &str, max_len: usize) -> Self {
         Self {
-            saved: characters.clone(),
-            characters,
+            value: value.chars().take(max_len).collect(),
             row: 0,
-            column: 0,
-            notice: String::new(),
+            col: 0,
+            uppercase: false,
+            max_len,
         }
     }
 
-    pub fn value(&self) -> String {
-        self.characters.iter().collect()
-    }
-
-    pub fn begin(&mut self) {
-        self.saved = self.characters.clone();
-        self.notice.clear();
-    }
-
-    pub fn handle(&mut self, action: Action) -> Option<EditResult> {
+    pub fn handle(&mut self, action: Action) -> CharGridAction {
         match action {
             Action::Up => {
-                self.row = (self.row + 4) % HOSTNAME_GRID.len();
-                self.notice.clear();
+                self.row = (self.row + CHAR_GRID.len() - 1) % CHAR_GRID.len();
+                CharGridAction::None
             }
             Action::Down => {
-                self.row = (self.row + 1) % HOSTNAME_GRID.len();
-                self.notice.clear();
+                self.row = (self.row + 1) % CHAR_GRID.len();
+                CharGridAction::None
             }
             Action::Left => {
-                self.column = (self.column + 7) % 8;
-                self.notice.clear();
+                self.col = (self.col + CHAR_GRID[0].len() - 1) % CHAR_GRID[0].len();
+                CharGridAction::None
             }
             Action::Right => {
-                self.column = (self.column + 1) % 8;
-                self.notice.clear();
+                self.col = (self.col + 1) % CHAR_GRID[0].len();
+                CharGridAction::None
             }
-            Action::Open => return self.stamp(),
+            Action::Open => {
+                let key = CHAR_GRID[self.row][self.col];
+                match key {
+                    "DEL" => {
+                        self.value.pop();
+                        CharGridAction::None
+                    }
+                    "OK" => CharGridAction::Submit,
+                    "Aa" => {
+                        self.uppercase = !self.uppercase;
+                        CharGridAction::None
+                    }
+                    "SP" => {
+                        if self.value.chars().count() < self.max_len {
+                            self.value.push(' ');
+                        }
+                        CharGridAction::None
+                    }
+                    ch => {
+                        if self.value.chars().count() < self.max_len {
+                            let c = ch.chars().next().unwrap_or(' ');
+                            let c = if c.is_ascii_alphabetic() && self.uppercase {
+                                c.to_ascii_uppercase()
+                            } else {
+                                c
+                            };
+                            self.value.push(c);
+                        }
+                        CharGridAction::None
+                    }
+                }
+            }
+            Action::Start => CharGridAction::Submit,
             Action::Back => {
-                self.characters = self.saved.clone();
-                self.notice.clear();
-                return Some(EditResult::Cancelled);
-            }
-            _ => {}
-        }
-        None
-    }
-
-    fn stamp(&mut self) -> Option<EditResult> {
-        match HOSTNAME_GRID[self.row][self.column] {
-            "DEL" => {
-                self.characters.pop();
-                self.notice.clear();
-            }
-            "OK" => match normalize_hostname(&self.value()) {
-                Ok(_) => {
-                    self.saved = self.characters.clone();
-                    self.notice.clear();
-                    return Some(EditResult::Saved);
-                }
-                Err(error) => self.notice = error,
-            },
-            choice => {
-                if self.characters.len() < HOSTNAME_MAX {
-                    self.characters
-                        .push(choice.chars().next().unwrap_or('a').to_ascii_lowercase());
-                    self.notice.clear();
-                }
-            }
-        }
-        None
-    }
-
-    pub fn draw(&self, canvas: &mut Canvas) {
-        canvas.fill_rect(
-            0,
-            CONTENT_TOP,
-            SCREEN_WIDTH as i32,
-            CONTENT_HEIGHT,
-            BG_COLOR,
-        );
-        canvas.fill_rect(10, 32, 300, 30, PANEL_COLOR);
-        canvas.stroke_rect(10, 32, 300, 30, GRID_COLOR);
-        canvas.draw_text("HOST", 16, 36, MUTED_COLOR, 1);
-        let value = self.value();
-        canvas.draw_text_clipped(&value, 16, 48, 280, TEXT_COLOR, 1);
-        let cursor_x = 16 + value.chars().count().min(34) as i32 * 8;
-        canvas.fill_rect(cursor_x, 48, 8, 8, ACCENT_COLOR);
-
-        let cell_width = 26;
-        let cell_height = 20;
-        let grid_x = (SCREEN_WIDTH as i32 - cell_width * 8) / 2;
-        for (row_index, row) in HOSTNAME_GRID.iter().enumerate() {
-            for (column_index, choice) in row.iter().enumerate() {
-                let x = grid_x + column_index as i32 * cell_width;
-                let y = 72 + row_index as i32 * 22;
-                let active = row_index == self.row && column_index == self.column;
-                if active {
-                    canvas.fill_rect(x, y, cell_width - 2, cell_height, ACCENT_COLOR);
+                if !self.value.is_empty() {
+                    self.value.pop();
+                    CharGridAction::None
                 } else {
-                    canvas.stroke_rect(x, y, cell_width - 2, cell_height, GRID_COLOR);
+                    CharGridAction::Cancel
                 }
-                let label = if *choice == "DEL" { "<-" } else { *choice };
+            }
+            Action::Quit => CharGridAction::None,
+        }
+    }
+
+    pub fn draw(&self, canvas: &mut Canvas, title: &str, hint: &str) {
+        canvas.fill_rect(8, 40, 304, 18, PANEL_COLOR);
+        canvas.stroke_rect(8, 40, 304, 18, GRID_COLOR);
+        if !title.is_empty() {
+            canvas.draw_text_clipped(title, 8, 30, 304, TEXT_COLOR, 1);
+        }
+        let mut shown = self.value.clone();
+        if shown.chars().count() < self.max_len {
+            shown.push('_');
+        }
+        canvas.draw_text_clipped(&shown, 12, 45, 296, ACCENT_COLOR, 1);
+
+        let cell_w = 26i32;
+        let cell_h = 16i32;
+        let grid_x = (SCREEN_WIDTH as i32 - cell_w * 8) / 2;
+        let grid_y = 64i32;
+        let row_spacing = 17i32;
+        for (ri, row) in CHAR_GRID.iter().enumerate() {
+            for (ci, key) in row.iter().enumerate() {
+                let x = grid_x + ci as i32 * cell_w;
+                let y = grid_y + ri as i32 * row_spacing;
+                let active = ri == self.row && ci == self.col;
+                if active {
+                    canvas.fill_rect(x, y, cell_w - 2, cell_h, ACCENT_COLOR);
+                } else {
+                    canvas.stroke_rect(x, y, cell_w - 2, cell_h, GRID_COLOR);
+                }
+                let label = match *key {
+                    "DEL" => "<-",
+                    "SP" => "SP",
+                    "Aa" => "Aa",
+                    k => k,
+                };
+                let upper_buf;
+                let display = if self.uppercase
+                    && label.len() == 1
+                    && label
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                {
+                    upper_buf = label.to_ascii_uppercase();
+                    upper_buf.as_str()
+                } else {
+                    label
+                };
                 let color = if active {
                     BG_COLOR
-                } else if *choice == "DEL" || *choice == "OK" {
+                } else if matches!(*key, "DEL" | "OK" | "Aa" | "SP") {
                     ACCENT_COLOR
                 } else {
                     TEXT_COLOR
                 };
-                let label_width = font::text_width(label, 1);
-                canvas.draw_text(
-                    label,
-                    x + (cell_width - 2 - label_width) / 2,
-                    y + 6,
-                    color,
-                    1,
-                );
+                let lw = display.chars().count() as i32 * 8;
+                canvas.draw_text(display, x + (cell_w - 2 - lw) / 2, y + 4, color, 1);
             }
         }
-        if !self.notice.is_empty() {
-            canvas.draw_text_clipped(&self.notice, 16, 192, 288, ACCENT_COLOR, 1);
-        }
+        let mode = if self.uppercase {
+            "MAYUS:ON"
+        } else {
+            "MAYUS:OFF"
+        };
+        let footer = if hint.is_empty() {
+            format!("A:sel START:ok B:borrar [{mode}]")
+        } else {
+            format!("{hint} [{mode}]")
+        };
+        canvas.draw_text_clipped(&footer, 8, CONTENT_BOTTOM - 10, 304, MUTED_COLOR, 1);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
