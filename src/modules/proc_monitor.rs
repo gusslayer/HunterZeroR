@@ -5,7 +5,9 @@ use std::time::Instant;
 use crate::core::input::Action;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::{ProcessRow, ProcessSampler, SystemStats};
-use crate::core::ui::{draw_help, draw_scroll_indicator, help_capacity, HelpSection, ScrollState};
+use crate::core::ui::{
+    draw_help, draw_scroll_indicator, help_capacity, DropdownMenu, HelpSection, ScrollState,
+};
 use crate::gfx::Canvas;
 use crate::theme::*;
 
@@ -37,6 +39,7 @@ pub struct ProcMonitorScreen {
     processes: Vec<ProcessRow>,
     list_view: ScrollState,
     last_refresh: Instant,
+    menu: DropdownMenu,
 }
 
 impl ProcMonitorScreen {
@@ -52,6 +55,7 @@ impl ProcMonitorScreen {
             processes,
             list_view,
             last_refresh: Instant::now(),
+            menu: DropdownMenu::new(),
         }
     }
 }
@@ -64,18 +68,38 @@ impl ToolScreen for ProcMonitorScreen {
     fn handle(&mut self, action: Action, _processes: &mut ProcessManager) -> Outcome {
         if self.show_help {
             match action {
-                Action::Open | Action::Start => self.show_help = false,
-                Action::Back => return Outcome::Close,
+                Action::Open | Action::Start | Action::Back => self.show_help = false,
                 Action::Up => self.help_scroll.move_by(-1),
                 Action::Down => self.help_scroll.move_by(1),
                 _ => {}
             }
             return Outcome::Stay;
         }
+        if self.menu.open {
+            if let Some(sel) = self.menu.handle(action, 3) {
+                match sel {
+                    0 => {
+                        self.processes = self.sampler.snapshot();
+                        self.list_view.update(self.processes.len(), None);
+                        self.last_refresh = Instant::now();
+                    }
+                    1 => {
+                        self.show_help = true;
+                        self.help_scroll.reset(help_capacity());
+                    }
+                    _ => return Outcome::Close,
+                }
+            }
+            return Outcome::Stay;
+        }
         match action {
             Action::Back => Outcome::Close,
-            Action::Open | Action::Start => {
+            Action::Open => {
                 self.show_help = true;
+                Outcome::Stay
+            }
+            Action::Start => {
+                self.menu.open();
                 Outcome::Stay
             }
             Action::Up => {
@@ -151,6 +175,16 @@ impl ToolScreen for ProcMonitorScreen {
             self.list_view.has_below(),
             ACCENT_COLOR,
         );
+        self.menu.draw(
+            canvas,
+            "PROCESOS / OPCIONES",
+            &["REFRESCAR", "AYUDA", "VOLVER"],
+        );
+    }
+
+    fn close(&mut self, _processes: &mut ProcessManager) {
+        self.menu.close();
+        self.show_help = false;
     }
 }
 

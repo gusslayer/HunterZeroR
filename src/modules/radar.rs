@@ -495,14 +495,42 @@ impl ToolScreen for RadarScreen {
                 self.pan(1.0, 0.0);
                 Outcome::Stay
             }
+            Action::X => {
+                // Zoom in
+                if self.zoom_idx + 1 < ZOOMS.len() {
+                    self.zoom_idx += 1;
+                    if self.zoom_idx == 1 && (self.center_lat == 0.0 && self.center_lon == 0.0) {
+                        self.center_lat = CENTER_LAT;
+                        self.center_lon = CENTER_LON;
+                    }
+                }
+                Outcome::Stay
+            }
+            Action::Y => {
+                // Zoom out
+                if self.zoom_idx > 0 {
+                    self.zoom_idx -= 1;
+                    if self.zoom_idx == 0 {
+                        // keep current center so user can keep tracking context; do not force world origin
+                    }
+                }
+                Outcome::Stay
+            }
+            Action::Select => {
+                // Fix/select nearest target to center. If same target is already locked, keep lock.
+                if let Some(id) = self.nearest_to_center() {
+                    self.locked_target = Some(id);
+                    self.status.clear();
+                } else {
+                    self.status = "Sin target para fijar".to_string();
+                }
+                Outcome::Stay
+            }
             Action::Open => {
-                self.zoom_idx = (self.zoom_idx + 1) % ZOOMS.len();
-                if self.zoom_idx == 1 && (self.center_lat == 0.0 && self.center_lon == 0.0) {
-                    self.center_lat = CENTER_LAT;
-                    self.center_lon = CENTER_LON;
-                } else if self.zoom_idx == 0 {
-                    self.center_lat = 0.0;
-                    self.center_lon = 0.0;
+                // A confirms selection too (convenience) but does not zoom.
+                if let Some(id) = self.nearest_to_center() {
+                    self.locked_target = Some(id);
+                    self.status.clear();
                 }
                 Outcome::Stay
             }
@@ -707,7 +735,15 @@ impl RadarScreen {
             let Some((x, y)) = self.project(t.lat, t.lon) else {
                 continue;
             };
-            if !(CONTENT_TOP..CONTENT_BOTTOM).contains(&y) {
+            // For locked target, keep drawing marker clamped to view so it remains visible when zoomed out/panned.
+            let (draw_x, draw_y, offscreen) = if is_locked {
+                let cx = x.clamp(4, SCREEN_WIDTH as i32 - 4);
+                let cy = y.clamp(CONTENT_TOP + 12, CONTENT_BOTTOM - 16);
+                (cx, cy, cx != x || cy != y)
+            } else {
+                (x, y, false)
+            };
+            if !is_locked && !(CONTENT_TOP..CONTENT_BOTTOM).contains(&draw_y) {
                 continue;
             }
 
@@ -729,7 +765,11 @@ impl RadarScreen {
             } else {
                 rgb(255, 180, 60)
             };
-            draw_target_icon(canvas, x, y, t.track_deg.unwrap_or(0.0), color);
+            draw_target_icon(canvas, draw_x, draw_y, t.track_deg.unwrap_or(0.0), color);
+            if is_locked && offscreen {
+                // Small direction hint when locked target is outside current viewport.
+                canvas.stroke_rect(draw_x - 4, draw_y - 4, 8, 8, ACCENT_COLOR);
+            }
 
             if !is_locked {
                 self.draw_buf.clear();
@@ -741,20 +781,41 @@ impl RadarScreen {
                     &t.callsign[..end]
                 };
                 let _ = write!(self.draw_buf, "{}", cs);
-                if y - 8 >= CONTENT_TOP {
-                    canvas.draw_text_clipped(&self.draw_buf, x + 5, y - 8, 70, TEXT_COLOR, 1);
+                if draw_y - 8 >= CONTENT_TOP {
+                    canvas.draw_text_clipped(
+                        &self.draw_buf,
+                        draw_x + 5,
+                        draw_y - 8,
+                        70,
+                        TEXT_COLOR,
+                        1,
+                    );
                 }
                 if let Some(alt) = t.alt_ft {
-                    if (CONTENT_TOP..CONTENT_BOTTOM - 8).contains(&y) {
+                    if (CONTENT_TOP..CONTENT_BOTTOM - 8).contains(&draw_y) {
                         self.draw_buf.clear();
                         let _ = write!(self.draw_buf, "{}ft", alt);
-                        canvas.draw_text_clipped(&self.draw_buf, x + 5, y, 55, MUTED_COLOR, 1);
+                        canvas.draw_text_clipped(
+                            &self.draw_buf,
+                            draw_x + 5,
+                            draw_y,
+                            55,
+                            MUTED_COLOR,
+                            1,
+                        );
                     }
                 } else if let Some(spd) = t.speed_kt {
-                    if (CONTENT_TOP..CONTENT_BOTTOM - 8).contains(&y) {
+                    if (CONTENT_TOP..CONTENT_BOTTOM - 8).contains(&draw_y) {
                         self.draw_buf.clear();
                         let _ = write!(self.draw_buf, "{}kt", spd);
-                        canvas.draw_text_clipped(&self.draw_buf, x + 5, y, 55, MUTED_COLOR, 1);
+                        canvas.draw_text_clipped(
+                            &self.draw_buf,
+                            draw_x + 5,
+                            draw_y,
+                            55,
+                            MUTED_COLOR,
+                            1,
+                        );
                     }
                 }
             }
@@ -813,25 +874,31 @@ impl RadarScreen {
             );
         }
 
-        // lock-on bottom bar
-        if let Some(t) = self.locked_target_ref() {
+        // lock-on detail panel (kept visible while zooming/panning)
+        if let Some(t) = self.locked_target_ref().cloned() {
             let cs = if t.callsign.is_empty() {
                 t.id.clone()
             } else {
                 t.callsign.clone()
             };
+            let tipo = match t.kind {
+                Mode::Aircraft => "AVION",
+                Mode::Ships => "BARCO",
+            };
             let alt = t
                 .alt_ft
-                .map(|a| a.to_string())
+                .map(|a| format!("{}ft", a))
                 .unwrap_or_else(|| "N/D".into());
-            let spd = t
-                .speed_kt
-                .map(|s| s.to_string())
+            let spd_kmh = t.speed_kt.map(|s| ((s as f64) * 1.852).round() as i32);
+            let spd = spd_kmh
+                .map(|s| format!("{}km/h", s))
                 .unwrap_or_else(|| "N/D".into());
             let trk = t
                 .track_deg
-                .map(|d| (d as i32).to_string())
+                .map(|d| format!("{}deg", (d as i32)))
                 .unwrap_or_else(|| "N/D".into());
+
+            // Bottom summary bar
             canvas.fill_rect(0, CONTENT_BOTTOM - 14, SCREEN_WIDTH as i32, 14, PANEL_COLOR);
             canvas.hline(
                 0,
@@ -840,12 +907,38 @@ impl RadarScreen {
                 ACCENT_COLOR,
             );
             self.draw_buf.clear();
-            let _ = write!(
-                self.draw_buf,
-                "LOCK {} ALT:{} SPD:{} TRK:{}",
-                cs, alt, spd, trk
-            );
+            let _ = write!(self.draw_buf, "LOCK {}  {}  {}", cs, tipo, spd);
             canvas.draw_text_clipped(&self.draw_buf, 4, CONTENT_BOTTOM - 11, 312, TEXT_COLOR, 1);
+
+            // Detail box (top-left) with coordinates and full data
+            let bx = 4;
+            let by = CONTENT_TOP + 12;
+            let bw = 176;
+            let bh = 54;
+            canvas.fill_rect(bx, by, bw, bh, rgb(18, 18, 18));
+            canvas.stroke_rect(bx, by, bw, bh, ACCENT_COLOR);
+            self.draw_buf.clear();
+            let _ = write!(self.draw_buf, "ID: {}", t.id);
+            canvas.draw_text_clipped(&self.draw_buf, bx + 4, by + 3, bw - 8, TEXT_COLOR, 1);
+            self.draw_buf.clear();
+            let _ = write!(self.draw_buf, "LAT:{:.5} LON:{:.5}", t.lat, t.lon);
+            canvas.draw_text_clipped(&self.draw_buf, bx + 4, by + 13, bw - 8, MUTED_COLOR, 1);
+            self.draw_buf.clear();
+            let _ = write!(self.draw_buf, "VEL:{}  RUMBO:{}", spd, trk);
+            canvas.draw_text_clipped(&self.draw_buf, bx + 4, by + 23, bw - 8, MUTED_COLOR, 1);
+            self.draw_buf.clear();
+            let _ = write!(self.draw_buf, "ALT:{}  TIPO:{}", alt, tipo);
+            canvas.draw_text_clipped(&self.draw_buf, bx + 4, by + 33, bw - 8, MUTED_COLOR, 1);
+            self.draw_buf.clear();
+            let _ = write!(self.draw_buf, "X:+ ZOOM  Y:- ZOOM  SEL:FIJAR");
+            canvas.draw_text_clipped(
+                &self.draw_buf,
+                bx + 4,
+                by + 43,
+                bw - 8,
+                rgb(120, 170, 120),
+                1,
+            );
         }
     }
 

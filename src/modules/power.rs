@@ -1,4 +1,4 @@
-//! Power menu: safe shutdown/reboot from the UI.
+﻿//! Power menu: safe shutdown/reboot from the UI.
 
 use std::process::{Command, Stdio};
 
@@ -6,7 +6,7 @@ use crate::core::input::Action;
 use crate::core::logging;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::SystemStats;
-use crate::core::ui::{draw_help, draw_row, help_capacity, ScrollState};
+use crate::core::ui::{draw_help, draw_row, help_capacity, DropdownMenu, ScrollState};
 use crate::gfx::Canvas;
 use crate::theme::*;
 
@@ -43,6 +43,7 @@ pub struct PowerScreen {
     selected: usize,
     help_scroll: ScrollState,
     message: String,
+    menu: DropdownMenu,
 }
 
 impl PowerScreen {
@@ -52,15 +53,16 @@ impl PowerScreen {
             selected: 0,
             help_scroll: ScrollState::new(help_capacity()),
             message: String::new(),
+            menu: DropdownMenu::new(),
         }
     }
 
     fn run_command(args: &[&str]) -> Result<(), String> {
         let Some(program) = args.first() else {
-            return Err("Comando vacío.".to_string());
+            return Err("Comando vacio.".to_string());
         };
         let Some(executable) = crate::core::process_manager::find_executable(program) else {
-            return Err(format!("No se encontró {program}."));
+            return Err(format!("No se encontro {program}."));
         };
         Command::new(executable)
             .args(&args[1..])
@@ -105,14 +107,35 @@ impl PowerScreen {
             }
         }
     }
+
+    fn close_screen(&mut self) {
+        self.menu.close();
+    }
 }
 
 impl ToolScreen for PowerScreen {
+    fn close(&mut self, _processes: &mut ProcessManager) {
+        self.close_screen();
+    }
     fn title(&self) -> &str {
         "APAGADO"
     }
 
     fn handle(&mut self, action: Action, _processes: &mut ProcessManager) -> Outcome {
+        if self.menu.open {
+            if let Some(sel) = self.menu.handle(action, 4) {
+                match sel {
+                    0 => self.phase = Phase::ConfirmShutdown,
+                    1 => self.phase = Phase::ConfirmReboot,
+                    2 => {
+                        self.help_scroll.reset(help_capacity());
+                        self.phase = Phase::Help;
+                    }
+                    _ => return Outcome::Close,
+                }
+            }
+            return Outcome::Stay;
+        }
         match self.phase {
             Phase::Menu => match action {
                 Action::Up => {
@@ -124,15 +147,7 @@ impl ToolScreen for PowerScreen {
                     Outcome::Stay
                 }
                 Action::Start => {
-                    match self.selected {
-                        0 => self.phase = Phase::ConfirmShutdown,
-                        1 => self.phase = Phase::ConfirmReboot,
-                        2 => {
-                            self.help_scroll.reset(help_capacity());
-                            self.phase = Phase::Help;
-                        }
-                        _ => return Outcome::Close,
-                    }
+                    self.menu.open();
                     Outcome::Stay
                 }
                 Action::Open => match self.selected {
@@ -225,16 +240,27 @@ impl ToolScreen for PowerScreen {
                         None,
                     );
                 }
-                canvas.draw_text("A: confirmar  B: volver", 16, 150, MUTED_COLOR, 1);
+                canvas.draw_text(
+                    "START: menu  A: confirmar  B: volver",
+                    16,
+                    150,
+                    MUTED_COLOR,
+                    1,
+                );
+                self.menu.draw(
+                    canvas,
+                    "APAGADO / OPCIONES",
+                    &["APAGAR", "REINICIAR", "AYUDA", "VOLVER"],
+                );
             }
             Phase::Help => draw_help(canvas, HELP, &mut self.help_scroll),
             Phase::ConfirmShutdown => {
-                canvas.draw_text("¿Apagar el sistema?", 16, 60, TEXT_COLOR, 1);
+                canvas.draw_text("Ã‚Â¿Apagar el sistema?", 16, 60, TEXT_COLOR, 1);
                 canvas.draw_text("A/START: confirmar", 16, 90, ACCENT_COLOR, 1);
                 canvas.draw_text("B: cancelar", 16, 106, MUTED_COLOR, 1);
             }
             Phase::ConfirmReboot => {
-                canvas.draw_text("¿Reiniciar el sistema?", 16, 60, TEXT_COLOR, 1);
+                canvas.draw_text("Ã‚Â¿Reiniciar el sistema?", 16, 60, TEXT_COLOR, 1);
                 canvas.draw_text("A/START: confirmar", 16, 90, ACCENT_COLOR, 1);
                 canvas.draw_text("B: cancelar", 16, 106, MUTED_COLOR, 1);
             }

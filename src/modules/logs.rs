@@ -8,7 +8,9 @@ use chrono::Utc;
 use crate::core::input::Action;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::SystemStats;
-use crate::core::ui::{draw_help, draw_scroll_indicator, help_capacity, HelpSection, ScrollState};
+use crate::core::ui::{
+    draw_help, draw_scroll_indicator, help_capacity, DropdownMenu, HelpSection, ScrollState,
+};
 use crate::gfx::{wrap_text, Canvas};
 use crate::theme::*;
 
@@ -48,6 +50,7 @@ pub struct LogsScreen {
     help_scroll: ScrollState,
     view: ScrollState,
     lines: Vec<String>,
+    menu: DropdownMenu,
 }
 
 impl LogsScreen {
@@ -59,6 +62,7 @@ impl LogsScreen {
             help_scroll: ScrollState::new(help_capacity()),
             view: ScrollState::new(((VIEW_BOTTOM - VIEW_TOP) / LINE_H).max(1) as usize),
             lines: Vec::new(),
+            menu: DropdownMenu::new(),
         };
         screen.reload();
         screen
@@ -130,9 +134,29 @@ impl ToolScreen for LogsScreen {
             match action {
                 Action::Up => self.help_scroll.move_by(-1),
                 Action::Down => self.help_scroll.move_by(1),
-                Action::Open | Action::Start => self.show_help = false,
-                Action::Back => return Outcome::Close,
+                Action::Open | Action::Start | Action::Back => self.show_help = false,
                 _ => {}
+            }
+            return Outcome::Stay;
+        }
+
+        if self.menu.open {
+            if let Some(sel) = self.menu.handle(action, 4) {
+                match sel {
+                    0 => {
+                        self.source = match self.source {
+                            Source::App => Source::Command,
+                            Source::Command => Source::App,
+                        };
+                        self.reload();
+                    }
+                    1 => self.clear_current(),
+                    2 => {
+                        self.show_help = true;
+                        self.help_scroll.reset(help_capacity());
+                    }
+                    _ => return Outcome::Close,
+                }
             }
             return Outcome::Stay;
         }
@@ -147,7 +171,7 @@ impl ToolScreen for LogsScreen {
                 };
                 self.reload();
             }
-            Action::Start => self.clear_current(),
+            Action::Start => self.menu.open(),
             Action::Back => return Outcome::Close,
             _ => {}
         }
@@ -203,7 +227,15 @@ impl ToolScreen for LogsScreen {
             self.view.has_below(),
             ACCENT_COLOR,
         );
+        self.menu.draw(
+            canvas,
+            "LOGS / OPCIONES",
+            &["CAMBIAR FUENTE", "VACIAR LOG", "AYUDA", "VOLVER"],
+        );
     }
 
-    fn close(&mut self, _processes: &mut ProcessManager) {}
+    fn close(&mut self, _processes: &mut ProcessManager) {
+        self.menu.close();
+        self.show_help = false;
+    }
 }

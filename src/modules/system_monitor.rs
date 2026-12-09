@@ -5,7 +5,9 @@ use std::time::Instant;
 use crate::core::input::Action;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::{disk_usage_percent, SystemStats};
-use crate::core::ui::{draw_frame, draw_help, help_capacity, HelpSection, ScrollState};
+use crate::core::ui::{
+    draw_frame, draw_help, help_capacity, DropdownMenu, HelpSection, ScrollState,
+};
 use crate::gfx::Canvas;
 use crate::theme::*;
 
@@ -30,6 +32,7 @@ pub struct SystemMonitorScreen {
     help_scroll: ScrollState,
     disk_percent: u8,
     last_disk_refresh: Instant,
+    menu: DropdownMenu,
 }
 
 impl SystemMonitorScreen {
@@ -39,6 +42,7 @@ impl SystemMonitorScreen {
             help_scroll: ScrollState::new(help_capacity()),
             disk_percent: disk_usage_percent(),
             last_disk_refresh: Instant::now(),
+            menu: DropdownMenu::new(),
         }
     }
 }
@@ -55,19 +59,40 @@ impl ToolScreen for SystemMonitorScreen {
     }
 
     fn handle(&mut self, action: Action, _processes: &mut ProcessManager) -> Outcome {
-        if action == Action::Back {
-            return Outcome::Close;
-        }
-        if action == Action::Open || action == Action::Start {
-            self.show_help = !self.show_help;
-            return Outcome::Stay;
-        }
         if self.show_help {
             match action {
+                Action::Back | Action::Open | Action::Start => self.show_help = false,
                 Action::Up => self.help_scroll.move_by(-1),
                 Action::Down => self.help_scroll.move_by(1),
                 _ => {}
             }
+            return Outcome::Stay;
+        }
+
+        if self.menu.open {
+            if let Some(sel) = self.menu.handle(action, 3) {
+                match sel {
+                    0 => {
+                        self.disk_percent = disk_usage_percent();
+                        self.last_disk_refresh = Instant::now();
+                    }
+                    1 => {
+                        self.show_help = true;
+                        self.help_scroll.reset(help_capacity());
+                    }
+                    _ => return Outcome::Close,
+                }
+            }
+            return Outcome::Stay;
+        }
+
+        match action {
+            Action::Start => self.menu.open(),
+            Action::Open => {
+                self.show_help = !self.show_help;
+            }
+            Action::Back => return Outcome::Close,
+            _ => {}
         }
         Outcome::Stay
     }
@@ -122,5 +147,15 @@ impl ToolScreen for SystemMonitorScreen {
             let color = if index < 3 { ACCENT_COLOR } else { TEXT_COLOR };
             canvas.draw_text_clipped(value, 18, 38 + index as i32 * 15, 284, color, 1);
         }
+        self.menu.draw(
+            canvas,
+            "SISTEMA / OPCIONES",
+            &["REFRESCAR DISCO", "AYUDA", "VOLVER"],
+        );
+    }
+
+    fn close(&mut self, _processes: &mut ProcessManager) {
+        self.menu.close();
+        self.show_help = false;
     }
 }

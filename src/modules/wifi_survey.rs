@@ -1,4 +1,4 @@
-//! Wi-Fi survey: real-time signal, gradient, and heatmap-style history.
+﻿//! Wi-Fi survey: real-time signal, gradient, and heatmap-style history.
 //!
 //! Runtime requirements:
 //! - Linux: `iw` must be installed and the process needs permission to scan
@@ -22,6 +22,7 @@ use crate::core::input::Action;
 use crate::core::logging;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::SystemStats;
+use crate::core::ui::DropdownMenu;
 use crate::gfx::Canvas;
 use crate::theme::*;
 
@@ -167,6 +168,7 @@ pub struct WifiSurveyScreen {
     stop: Arc<AtomicBool>,
     ctl: Arc<Mutex<WorkerCtl>>,
     worker: Option<JoinHandle<()>>,
+    menu: DropdownMenu,
 }
 
 impl WifiSurveyScreen {
@@ -215,6 +217,7 @@ impl WifiSurveyScreen {
             stop,
             ctl,
             worker,
+            menu: DropdownMenu::new(),
         }
     }
 
@@ -518,7 +521,7 @@ impl WifiSurveyScreen {
     fn signal_color(&self, dbm: i32) -> Color {
         let span = (self.v_max - self.v_min).max(1) as f32;
         let t = ((dbm - self.v_min) as f32 / span).clamp(0.0, 1.0);
-        // Rojo (débil) -> amarillo -> verde -> cian -> azul (fuerte)
+        // Rojo (dÃ©bil) -> amarillo -> verde -> cian -> azul (fuerte)
         let (r, g, b) = if t < 0.25 {
             let k = t / 0.25;
             (
@@ -567,7 +570,7 @@ impl WifiSurveyScreen {
             GRID_COLOR,
         );
 
-        // Valores intermedios del eje Y y guÃ­as suaves.
+        // Valores intermedios del eje Y y guÃƒÂ­as suaves.
         let mut dbm = self.v_min;
         while dbm <= self.v_max {
             let y = self.dbm_to_graph_y(dbm);
@@ -627,7 +630,7 @@ impl WifiSurveyScreen {
         let n = samples.len();
         let x_at = |i: usize| -> i32 { GRAPH_LEFT + (i as i32 * max_x) / (n as i32 - 1) };
 
-        // Curva de potencia dB: color por nivel (rojo=débil, azul=fuerte).
+        // Curva de potencia dB: color por nivel (rojo=dÃ©bil, azul=fuerte).
         let mut prev_x = x_at(0);
         let mut prev_y = self.dbm_to_graph_y(samples[0]);
         for i in 1..n {
@@ -667,12 +670,122 @@ impl Drop for WifiSurveyScreen {
     }
 }
 
+impl WifiSurveyScreen {
+    fn menu_items(&self) -> Vec<&'static str> {
+        match self.mode {
+            Mode::Discover => vec![
+                "RESCANEAR",
+                "MEDIR SELECCIONADO",
+                "SIGUIENTE IFACE",
+                "VOLVER",
+            ],
+            Mode::Survey => vec![
+                "RESCANEAR",
+                "GUARDAR SNAPSHOT",
+                "ZOOM +",
+                "ZOOM -",
+                "VOLVER A SCAN",
+                "VOLVER",
+            ],
+        }
+    }
+
+    fn apply_menu(&mut self, sel: usize) -> Outcome {
+        match self.mode {
+            Mode::Discover => match sel {
+                0 => self.trigger_rescan(),
+                1 => {
+                    if let Some(entry) = self.scan_entries.get(self.scan_selected).cloned() {
+                        self.history.clear();
+                        self.save_flash = None;
+                        self.last_error = None;
+                        self.survey_bssid = Some(entry.bssid.clone());
+                        if let Ok(mut ctl) = self.ctl.lock() {
+                            ctl.force_scan = true;
+                            ctl.mode = Mode::Survey;
+                        }
+                        self.mode = Mode::Survey;
+                        self.status_msg = format!("MIDIENDO {}", entry.ssid);
+                        logging::event("INFO", "wifi_survey", "Survey iniciado");
+                    } else {
+                        self.status_msg = "NO HAY SSID SELECCIONADO".to_string();
+                    }
+                }
+                2 => {
+                    if self.ifaces.len() > 1 {
+                        self.iface_idx = (self.iface_idx + 1) % self.ifaces.len();
+                        if let Some(iface) = self.ifaces.get(self.iface_idx).cloned() {
+                            self.status_msg = format!("IFACE: {iface}");
+                            if let Ok(mut ctl) = self.ctl.lock() {
+                                ctl.iface = iface;
+                                ctl.force_scan = true;
+                            }
+                        }
+                    }
+                }
+                _ => return Outcome::Close,
+            },
+            Mode::Survey => match sel {
+                0 => self.trigger_rescan(),
+                1 => self.save_snapshot(),
+                2 => self.zoom = self.zoom.next(),
+                3 => self.zoom = self.zoom.prev(),
+                4 => {
+                    self.survey_bssid = None;
+                    self.last_error = None;
+                    self.set_mode(Mode::Discover);
+                    self.status_msg = "SELECCIONA UN SSID Y PULSA A".to_string();
+                }
+                _ => return Outcome::Close,
+            },
+        }
+        Outcome::Stay
+    }
+
+    fn trigger_rescan(&mut self) {
+        if self.mode == Mode::Discover {
+            let prev = self
+                .ifaces
+                .get(self.iface_idx)
+                .cloned()
+                .unwrap_or_else(|| "wlan0".to_string());
+            let refreshed = detect_wifi_ifaces();
+            if !refreshed.is_empty() {
+                self.ifaces = refreshed;
+                self.iface_idx = self.ifaces.iter().position(|i| i == &prev).unwrap_or(0);
+            }
+        }
+        let iface = self
+            .ifaces
+            .get(self.iface_idx)
+            .cloned()
+            .unwrap_or_else(|| "wlan0".to_string());
+        if let Ok(mut ctl) = self.ctl.lock() {
+            ctl.iface = iface;
+            ctl.force_scan = true;
+        }
+        self.status_msg = if self.mode == Mode::Discover {
+            "ESCANEANDO...".to_string()
+        } else {
+            "MIDIENDO...".to_string()
+        };
+    }
+}
+
 impl ToolScreen for WifiSurveyScreen {
     fn title(&self) -> &str {
         "WIFI SURVEY"
     }
 
     fn handle(&mut self, action: Action, _processes: &mut ProcessManager) -> Outcome {
+        if self.menu.open {
+            let items = self.menu_items();
+            if let Some(sel) = self.menu.handle(action, items.len()) {
+                return self.apply_menu(sel);
+            }
+            return Outcome::Stay;
+        }
+
         match action {
             Action::Back => {
                 if self.mode == Mode::Survey {
@@ -755,32 +868,7 @@ impl ToolScreen for WifiSurveyScreen {
                 }
             }
             Action::Start => {
-                if self.mode == Mode::Discover {
-                    let prev = self
-                        .ifaces
-                        .get(self.iface_idx)
-                        .cloned()
-                        .unwrap_or_else(|| "wlan0".to_string());
-                    let refreshed = detect_wifi_ifaces();
-                    if !refreshed.is_empty() {
-                        self.ifaces = refreshed;
-                        self.iface_idx = self.ifaces.iter().position(|i| i == &prev).unwrap_or(0);
-                    }
-                }
-                let iface = self
-                    .ifaces
-                    .get(self.iface_idx)
-                    .cloned()
-                    .unwrap_or_else(|| "wlan0".to_string());
-                if let Ok(mut ctl) = self.ctl.lock() {
-                    ctl.iface = iface;
-                    ctl.force_scan = true;
-                }
-                self.status_msg = if self.mode == Mode::Discover {
-                    "ESCANEANDO...".to_string()
-                } else {
-                    "MIDIENDO...".to_string()
-                };
+                self.menu.open();
             }
             _ => {}
         }
@@ -841,9 +929,12 @@ impl ToolScreen for WifiSurveyScreen {
         self.draw_scan_list(canvas);
         self.draw_graph(canvas);
         self.draw_save_flash(canvas);
+        let items = self.menu_items();
+        self.menu.draw(canvas, "WIFI SURVEY / OPCIONES", &items);
     }
 
     fn close(&mut self, _processes: &mut ProcessManager) {
+        self.menu.close();
         self.stop.store(true, Ordering::SeqCst);
     }
 }
@@ -897,7 +988,7 @@ fn collect_scan(sim_tick: i32, iface: &str) -> WorkerMsg {
         let _ = sim_tick;
         if iface.trim().is_empty() {
             return WorkerMsg::Error(
-                "SCAN: no se detectÃ³ interfaz Wi-Fi. Revisa adaptador/rfkill.".to_string(),
+                "SCAN: no se detectÃƒÂ³ interfaz Wi-Fi. Revisa adaptador/rfkill.".to_string(),
             );
         }
         match run_iw_scan(iface) {

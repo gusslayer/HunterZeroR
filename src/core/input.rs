@@ -1,4 +1,4 @@
-//! Platform-neutral input actions.
+﻿//! Platform-neutral input actions.
 //!
 //! The GPi Case 2W exposes its buttons through different kernel interfaces
 //! (evdev gamepad, GPIO keyboard, or both at once). Each platform backend
@@ -20,6 +20,12 @@ pub enum Action {
     Back,
     /// START / Tab: run the current operation (treated as Open inside modules).
     Start,
+    /// X button / X key: secondary action (zoom in in radar).
+    X,
+    /// Y button / E key: secondary action (zoom out in radar).
+    Y,
+    /// SELECT button: select/fix target (radar).
+    Select,
     /// A real exit request (window close, F10, Ctrl+Q). B never exits.
     Quit,
 }

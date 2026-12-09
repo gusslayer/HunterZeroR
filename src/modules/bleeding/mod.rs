@@ -194,7 +194,11 @@ impl BleedingScreen {
         }
         let address = self.editor.value();
         let mode = self.mode();
-        let protocol = PROTOCOLS[self.protocol_index];
+        let protocol = if mode == Mode::Ble {
+            "GATT"
+        } else {
+            PROTOCOLS[self.protocol_index]
+        };
         let port = port_for_protocol(protocol);
         let packet_size = PACKET_SIZES[self.packet_index];
         let workers = THREAD_COUNTS[self.thread_index];
@@ -314,7 +318,7 @@ impl BleedingScreen {
         Outcome::Stay
     }
 
-    fn handle_prepare(&mut self, action: Action, processes: &mut ProcessManager) -> Outcome {
+    fn handle_prepare(&mut self, action: Action) -> Outcome {
         match action {
             Action::Up => {
                 self.prepare_selected =
@@ -335,7 +339,6 @@ impl BleedingScreen {
             Action::Back => self.phase = Phase::Settings,
             _ => {}
         }
-        let _ = processes;
         Outcome::Stay
     }
 
@@ -639,7 +642,7 @@ impl ToolScreen for BleedingScreen {
             }
             Phase::Devices => self.handle_devices(action),
             Phase::Services => self.handle_services(action),
-            Phase::Prepare => self.handle_prepare(action, processes),
+            Phase::Prepare => self.handle_prepare(action),
             Phase::Confirm => {
                 match action {
                     Action::Back => self.phase = Phase::Prepare,

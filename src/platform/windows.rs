@@ -227,7 +227,11 @@ fn key_action(virtual_key: u16) -> Option<Action> {
         0x0D | 0x20 => Some(Action::Open),  // Return / Space
         0x1B | 0x08 => Some(Action::Back),  // Escape / Backspace
         0x09 | 0x11 => Some(Action::Start), // Tab / Ctrl
-        0x79 => Some(Action::Quit),         // F10
+        // Radar controls (dev): X = zoom in, Y/E = zoom out, Shift = Select/fix target
+        0x58 => Some(Action::X),        // X
+        0x59 | 0x45 => Some(Action::Y), // Y or E
+        0x10 => Some(Action::Select),   // Shift (Select)
+        0x79 => Some(Action::Quit),     // F10
         0x51 => {
             // Ctrl+Q
             let ctrl_down = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;

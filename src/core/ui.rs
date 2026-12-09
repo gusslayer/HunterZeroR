@@ -932,7 +932,7 @@ impl CharGridInput {
                     CharGridAction::Cancel
                 }
             }
-            Action::Quit => CharGridAction::None,
+            Action::Quit | Action::X | Action::Y | Action::Select => CharGridAction::None,
         }
     }
 
@@ -1006,6 +1006,102 @@ impl CharGridInput {
         canvas.draw_text_clipped(&footer, 8, CONTENT_BOTTOM - 10, 304, MUTED_COLOR, 1);
     }
 }
+// ---------------------------------------------------------------------------
+// Reusable dropdown menu overlay (START to open, A/START to select, B to close)
+// ---------------------------------------------------------------------------
+
+pub struct DropdownMenu {
+    pub open: bool,
+    pub idx: usize,
+}
+
+impl DropdownMenu {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            idx: 0,
+        }
+    }
+
+    pub fn open(&mut self) {
+        self.open = true;
+        self.idx = 0;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Handles navigation when open. Returns Some(selected_index) when user confirms.
+    pub fn handle(&mut self, action: Action, item_count: usize) -> Option<usize> {
+        if !self.open || item_count == 0 {
+            return None;
+        }
+        match action {
+            Action::Back => {
+                self.close();
+                None
+            }
+            Action::Up => {
+                if self.idx == 0 {
+                    self.idx = item_count - 1;
+                } else {
+                    self.idx -= 1;
+                }
+                None
+            }
+            Action::Down => {
+                self.idx = (self.idx + 1) % item_count;
+                None
+            }
+            Action::Open | Action::Start => {
+                let selected = self.idx.min(item_count - 1);
+                self.close();
+                Some(selected)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn draw(&self, canvas: &mut Canvas, title: &str, items: &[&str]) {
+        if !self.open || items.is_empty() {
+            return;
+        }
+        let x = 36i32;
+        let y = CONTENT_TOP + 20;
+        let w = 248i32;
+        let item_h = 14i32;
+        let h = (items.len() as i32) * item_h + 18;
+        canvas.fill_rect(x, y, w, h, PANEL_COLOR);
+        canvas.stroke_rect(x, y, w, h, ACCENT_COLOR);
+        canvas.draw_text_clipped(title, x + 8, y + 4, w - 16, ACCENT_COLOR, 1);
+        for (i, label) in items.iter().enumerate() {
+            let iy = y + 14 + (i as i32) * item_h;
+            let selected = i == self.idx;
+            if selected {
+                canvas.fill_rect(x + 4, iy - 1, w - 8, item_h - 1, rgb(50, 50, 50));
+            }
+            if selected {
+                canvas.draw_text_clipped(">", x + 8, iy, 10, ACCENT_COLOR, 1);
+            }
+            canvas.draw_text_clipped(
+                label,
+                x + 18,
+                iy,
+                w - 26,
+                if selected { TEXT_COLOR } else { MUTED_COLOR },
+                1,
+            );
+        }
+    }
+}
+
+impl Default for DropdownMenu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

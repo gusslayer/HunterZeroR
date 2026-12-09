@@ -1,4 +1,4 @@
-//! Linux framebuffer (`/dev/fb0`) display and evdev input.
+﻿//! Linux framebuffer (`/dev/fb0`) display and evdev input.
 //!
 //! This is the path used on the GPi Case 2W. With `vc4-kms-dpi-generic` the
 //! kernel exposes a 640x480 framebuffer through fbdev emulation; no X server,
@@ -302,11 +302,16 @@ const KEY_UP: u16 = 103;
 const KEY_LEFT: u16 = 105;
 const KEY_RIGHT: u16 = 106;
 const KEY_DOWN: u16 = 108;
-const BTN_A: u16 = 304;
-const BTN_B: u16 = 305;
-const BTN_NORTH: u16 = 307;
-#[allow(dead_code)]
-const BTN_WEST: u16 = 308;
+const KEY_X: u16 = 45;
+const KEY_C: u16 = 46;
+const KEY_E: u16 = 18;
+const KEY_SELECT: u16 = 0x161; // KEY_SELECT on some kernels
+const BTN_A: u16 = 304; // BTN_SOUTH
+const BTN_B: u16 = 305; // BTN_EAST
+const BTN_C: u16 = 306;
+const BTN_NORTH: u16 = 307; // X on many pads
+const BTN_WEST: u16 = 308; // Y on many pads
+const BTN_SELECT: u16 = 314;
 const BTN_START: u16 = 315;
 const BTN_MODE: u16 = 316;
 const BTN_DPAD_UP: u16 = 544;
@@ -436,7 +441,12 @@ fn key_action(code: u16, ctrl: bool) -> Option<Action> {
         KEY_DOWN | BTN_DPAD_DOWN => Some(Action::Down),
         KEY_LEFT | BTN_DPAD_LEFT => Some(Action::Left),
         KEY_RIGHT | BTN_DPAD_RIGHT => Some(Action::Right),
-        KEY_ENTER | KEY_KPENTER | KEY_SPACE | BTN_A | BTN_NORTH => Some(Action::Open),
+        KEY_ENTER | KEY_KPENTER | KEY_SPACE | BTN_A => Some(Action::Open),
+        // X / E for zoom controls (also gamepad X/Y). C kept as legacy alias for X.
+        KEY_X | KEY_C | BTN_NORTH => Some(Action::X),
+        KEY_E | BTN_WEST => Some(Action::Y),
+        // SELECT button fixes/selects target in radar.
+        BTN_SELECT | KEY_SELECT => Some(Action::Select),
         KEY_ESC | KEY_BACKSPACE | BTN_B => Some(Action::Back),
         KEY_TAB | BTN_START | BTN_MODE => Some(Action::Start),
         KEY_F10 => Some(Action::Quit),

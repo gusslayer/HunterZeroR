@@ -13,7 +13,8 @@ use crate::core::input::Action;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::SystemStats;
 use crate::core::ui::{
-    draw_help, draw_row, draw_scroll_indicator, help_capacity, HelpSection, ScrollState,
+    draw_help, draw_row, draw_scroll_indicator, help_capacity, DropdownMenu, HelpSection,
+    ScrollState,
 };
 use crate::gfx::{wrap_text, Canvas};
 use crate::theme::*;
@@ -58,6 +59,7 @@ pub struct UpdateScreen {
     activity: f32,
     result_view: ScrollState,
     _root: std::path::PathBuf,
+    menu: DropdownMenu,
 }
 
 impl UpdateScreen {
@@ -71,6 +73,7 @@ impl UpdateScreen {
             activity: 0.0,
             result_view: ScrollState::new(((RESULT_BOTTOM - RESULT_TOP) / RESULT_ROW) as usize),
             _root: root.to_path_buf(),
+            menu: DropdownMenu::new(),
         }
     }
 
@@ -101,6 +104,20 @@ impl ToolScreen for UpdateScreen {
     }
 
     fn handle(&mut self, action: Action, processes: &mut ProcessManager) -> Outcome {
+        if self.menu.open {
+            if let Some(sel) = self.menu.handle(action, 4) {
+                match sel {
+                    0 => self.start(processes),
+                    1 => {
+                        self.help_scroll.reset(help_capacity());
+                        self.phase = Phase::Help;
+                    }
+                    2 => { /* cerrar menu */ }
+                    _ => return Outcome::Close,
+                }
+            }
+            return Outcome::Stay;
+        }
         match self.phase {
             Phase::Menu => match action {
                 Action::Up => {
@@ -112,7 +129,7 @@ impl ToolScreen for UpdateScreen {
                     Outcome::Stay
                 }
                 Action::Start => {
-                    self.start(processes);
+                    self.menu.open();
                     Outcome::Stay
                 }
                 Action::Open => match self.selected {
@@ -213,10 +230,15 @@ impl ToolScreen for UpdateScreen {
                         None,
                     );
                 }
-                let tip = "Update: git pull, build release, instala y reinicia el servicio.";
+                let tip = "START: menu. Update: git pull, build, install y reinicia servicio.";
                 for (index, line) in wrap_text(tip, 34).iter().take(2).enumerate() {
                     canvas.draw_text(line, 16, 120 + index as i32 * 12, MUTED_COLOR, 1);
                 }
+                self.menu.draw(
+                    canvas,
+                    "UPDATE / OPCIONES",
+                    &["ACTUALIZAR", "AYUDA", "CERRAR MENU", "VOLVER"],
+                );
             }
             Phase::Help => draw_help(canvas, HELP, &mut self.help_scroll),
             Phase::Running => {
@@ -296,6 +318,7 @@ impl ToolScreen for UpdateScreen {
     }
 
     fn close(&mut self, processes: &mut ProcessManager) {
+        self.menu.close();
         if self.phase == Phase::Running {
             processes.stop();
         }
@@ -312,7 +335,7 @@ fn last_meaningful_line(output: &str) -> Option<String> {
 
 fn update_progress(output: &str, message: &str) -> (f32, &'static str) {
     let haystack = format!("{output}\n{message}").to_ascii_lowercase();
-    let (progress, step) = if haystack.contains("actualización completa")
+    let (progress, step) = if haystack.contains("actualizaciÃ³n completa")
         || haystack.contains("actualizacion completa")
     {
         (1.0, "Completado")

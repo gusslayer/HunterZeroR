@@ -1,4 +1,4 @@
-//! Reusable settings, confirmation, help and result flow for one tool module.
+﻿//! Reusable settings, confirmation, help and result flow for one tool module.
 //!
 //! Ping and Nmap only differ in their parameter range, timeout and command
 //! builder; the D-pad navigation is identical, so it lives here.

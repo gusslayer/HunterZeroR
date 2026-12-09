@@ -13,8 +13,8 @@ use crate::core::logging;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::SystemStats;
 use crate::core::ui::{
-    draw_help, draw_scroll_indicator, help_capacity, CharGridAction, CharGridInput, HelpSection,
-    ScrollState,
+    draw_help, draw_scroll_indicator, help_capacity, CharGridAction, CharGridInput, DropdownMenu,
+    HelpSection, ScrollState,
 };
 use crate::gfx::Canvas;
 use crate::theme::*;
@@ -73,6 +73,7 @@ pub struct WifiConnectScreen {
     pw_input: CharGridInput,
     help_scroll: ScrollState,
     started_at: Option<Instant>,
+    menu: DropdownMenu,
 }
 
 impl WifiConnectScreen {
@@ -81,7 +82,7 @@ impl WifiConnectScreen {
             phase: Phase::List,
             nets: Vec::new(),
             scroll: ScrollState::new(list_capacity()),
-            status: "A/START: escanear redes Wi-Fi".to_string(),
+            status: "START: menu  A: conectar  Izq: resc.".to_string(),
             rx: None,
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
@@ -89,6 +90,7 @@ impl WifiConnectScreen {
             pw_input: CharGridInput::new("", 64),
             help_scroll: ScrollState::new(help_capacity()),
             started_at: None,
+            menu: DropdownMenu::new(),
         };
         s.start_scan();
         s
@@ -161,6 +163,34 @@ impl ToolScreen for WifiConnectScreen {
     }
 
     fn handle(&mut self, action: Action, _processes: &mut ProcessManager) -> Outcome {
+        if self.menu.open {
+            if let Some(sel) = self.menu.handle(action, 4) {
+                match sel {
+                    0 => self.start_scan(),
+                    1 => {
+                        if let Some(net) = self.selected_net().cloned() {
+                            if net.security.is_empty() || net.security == "--" {
+                                self.selected_net = Some(net.clone());
+                                self.start_connect(net.ssid, None);
+                            } else {
+                                self.status = format!("Red: {}", net.ssid);
+                                self.selected_net = Some(net);
+                                self.pw_input = CharGridInput::new("", 64);
+                                self.phase = Phase::Password;
+                            }
+                        } else {
+                            self.start_scan();
+                        }
+                    }
+                    2 => {
+                        self.help_scroll.reset(help_capacity());
+                        self.phase = Phase::Help;
+                    }
+                    _ => return Outcome::Close,
+                }
+            }
+            return Outcome::Stay;
+        }
         match self.phase {
             Phase::List => match action {
                 Action::Up => {
@@ -171,7 +201,7 @@ impl ToolScreen for WifiConnectScreen {
                     self.scroll.move_by(1);
                     Outcome::Stay
                 }
-                Action::Open | Action::Start => {
+                Action::Open => {
                     if let Some(net) = self.selected_net().cloned() {
                         if net.security.is_empty() || net.security == "--" {
                             self.selected_net = Some(net.clone());
@@ -185,6 +215,10 @@ impl ToolScreen for WifiConnectScreen {
                     } else {
                         self.start_scan();
                     }
+                    Outcome::Stay
+                }
+                Action::Start => {
+                    self.menu.open();
                     Outcome::Stay
                 }
                 Action::Left => {
@@ -225,8 +259,12 @@ impl ToolScreen for WifiConnectScreen {
                 Outcome::Stay
             }
             Phase::Result => match action {
-                Action::Open | Action::Start => {
+                Action::Open => {
                     self.start_scan();
+                    Outcome::Stay
+                }
+                Action::Start => {
+                    self.menu.open();
                     Outcome::Stay
                 }
                 Action::Back => {
@@ -265,7 +303,7 @@ impl ToolScreen for WifiConnectScreen {
                 self.nets = nets;
                 self.scroll = ScrollState::new(list_capacity());
                 self.scroll.update(self.nets.len(), None);
-                self.status = format!("{} red(es). A: conectar  Izq: resc.", self.nets.len());
+                self.status = format!("{} red(es). START: menu A: conectar", self.nets.len());
                 self.phase = Phase::List;
                 self.rx = None;
             }
@@ -370,6 +408,14 @@ impl ToolScreen for WifiConnectScreen {
                     self.scroll.has_below(),
                     ACCENT_COLOR,
                 );
+                canvas.draw_text_clipped(
+                    "START: menu  A: conectar  Izq: resc",
+                    8,
+                    198,
+                    304,
+                    MUTED_COLOR,
+                    1,
+                );
             }
             Phase::Password => {
                 let ssid = self
@@ -395,7 +441,7 @@ impl ToolScreen for WifiConnectScreen {
             }
             Phase::Result => {
                 canvas.draw_text_clipped(
-                    "A/START: reescanear  B: volver",
+                    "A: reescanear  START: menu  B: volver",
                     8,
                     52,
                     304,
@@ -405,9 +451,15 @@ impl ToolScreen for WifiConnectScreen {
             }
             Phase::Help => {}
         }
+        self.menu.draw(
+            canvas,
+            "WIFI / OPCIONES",
+            &["ESCANEAR", "CONECTAR", "AYUDA", "VOLVER"],
+        );
     }
 
     fn close(&mut self, _processes: &mut ProcessManager) {
+        self.menu.close();
         self.stop_worker();
     }
 }

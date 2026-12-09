@@ -12,7 +12,9 @@ use crate::core::input::Action;
 use crate::core::logging;
 use crate::core::process_manager::ProcessManager;
 use crate::core::system_stats::SystemStats;
-use crate::core::ui::{draw_help, draw_scroll_indicator, help_capacity, HelpSection, ScrollState};
+use crate::core::ui::{
+    draw_help, draw_scroll_indicator, help_capacity, DropdownMenu, HelpSection, ScrollState,
+};
 use crate::gfx::Canvas;
 use crate::theme::*;
 
@@ -58,6 +60,7 @@ pub struct ArpScanScreen {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     started_at: Option<Instant>,
+    menu: DropdownMenu,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +82,7 @@ impl ArpScanScreen {
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
             started_at: None,
+            menu: DropdownMenu::new(),
         }
     }
 
@@ -132,6 +136,22 @@ impl ToolScreen for ArpScanScreen {
     }
 
     fn handle(&mut self, action: Action, _processes: &mut ProcessManager) -> Outcome {
+        if self.menu.open {
+            if let Some(sel) = self.menu.handle(action, 4) {
+                match sel {
+                    0 => self.start_scan(),
+                    1 => {
+                        self.scroll = ScrollState::new(help_capacity());
+                        self.phase = Phase::Help;
+                    }
+                    2 => {
+                        // keep results/menu state, just close dropdown
+                    }
+                    _ => return Outcome::Close,
+                }
+            }
+            return Outcome::Stay;
+        }
         match self.phase {
             Phase::Menu | Phase::Result => match action {
                 Action::Up => {
@@ -142,8 +162,12 @@ impl ToolScreen for ArpScanScreen {
                     self.scroll.move_by(1);
                     Outcome::Stay
                 }
-                Action::Open | Action::Start => {
+                Action::Open => {
                     self.start_scan();
+                    Outcome::Stay
+                }
+                Action::Start => {
+                    self.menu.open();
                     Outcome::Stay
                 }
                 Action::Right => {
@@ -304,16 +328,22 @@ impl ToolScreen for ArpScanScreen {
             ACCENT_COLOR,
         );
         canvas.draw_text_clipped(
-            "A/START: reescanear",
+            "START: menu  A: reescanear",
             8,
             CONTENT_BOTTOM - 10,
             304,
             MUTED_COLOR,
             1,
         );
+        self.menu.draw(
+            canvas,
+            "ARP / OPCIONES",
+            &["ESCANEAR", "AYUDA", "CERRAR MENU", "VOLVER"],
+        );
     }
 
     fn close(&mut self, _processes: &mut ProcessManager) {
+        self.menu.close();
         self.stop_scan();
     }
 }
