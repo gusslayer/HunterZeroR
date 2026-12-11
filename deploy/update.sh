@@ -44,6 +44,23 @@ else
   SUDO="sudo"
 fi
 
+# Dependencias del sistema necesarias para compilar y para el apagado seguro GPIO.
+# build-essential / pkg-config: requeridos por crates con build scripts (sgp4, ureq, etc.).
+# gpiod: herramientas gpioset/gpiomon y acceso a /dev/gpiochip0 para safe shutdown.
+for cmd_pkg in build-essential pkg-config gpiod; do
+  cmd_name="$cmd_pkg"
+  case "$cmd_pkg" in
+    build-essential) cmd_name="make" ;;
+    pkg-config) cmd_name="pkg-config" ;;
+    gpiod) cmd_name="gpioset" ;;
+  esac
+  if ! command -v "$cmd_name" >/dev/null 2>&1; then
+    log "Instalando dependencia del sistema faltante: $cmd_pkg"
+    $SUDO apt-get install -y --no-install-recommends "$cmd_pkg" >/dev/null 2>&1 ||
+      warn "No se pudo instalar $cmd_pkg; la compilación o el apagado GPIO podrían fallar."
+  fi
+done
+
 # arp-scan/Nmap are used by the LAN scanner; install them if an older image
 # did not have them so the module never fails with "No such file or directory".
 for cmd in arp-scan nmap curl; do
@@ -214,6 +231,24 @@ WantedBy=multi-user.target
 EOF
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
+
+# Asegurar grupo gpio y sudoers para poweroff (apagado seguro por GPIO).
+if [[ -n "${SUDO_USER:-}" ]]; then
+  if getent group gpio >/dev/null 2>&1; then
+    usermod -aG gpio "$SUDO_USER" 2>/dev/null || true
+  fi
+fi
+if ! grep -q "hunterzero" /etc/sudoers 2>/dev/null; then
+  echo "${SUDO_USER} ALL=(ALL) NOPASSWD: /sbin/poweroff, /usr/sbin/poweroff, /bin/systemctl poweroff" \
+    | $SUDO tee /etc/sudoers.d/hunterzero >/dev/null 2>&1 || true
+fi
+
+# Deshabilitar servicio legacy para evitar conflicto en /dev/gpiochip0.
+if [[ -f /etc/systemd/system/hunterzero-poweroff.service ]]; then
+  $SUDO systemctl disable --now hunterzero-poweroff.service 2>/dev/null || true
+  $SUDO rm -f /etc/systemd/system/hunterzero-poweroff.service
+  $SUDO systemctl daemon-reload
+fi
 
 log "Configurando apagado seguro GPIO (GPi Case 2W)..."
 CONFIG_DST="/boot/firmware/config.txt"

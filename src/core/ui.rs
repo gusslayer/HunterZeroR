@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use crate::core::font;
 use crate::core::input::Action;
-use crate::core::system_stats::SystemStats;
+use crate::core::system_stats::{SystemStats, VoltageState};
 use crate::core::validation::normalize_mac;
 use crate::gfx::{wrap_text, Canvas};
 use crate::theme::*;
@@ -385,6 +385,15 @@ pub fn draw_global_header(canvas: &mut Canvas, stats: &SystemStats) {
         battery_color
     };
     canvas.draw_text(&battery_text, 246, text_y, battery_text_color, 1);
+
+    // Voltage state x=260 (from Raspberry Pi firmware get_throttled).
+    let (volt_text, volt_color) = match stats.voltage_state {
+        VoltageState::Ok => ("VOLT: OK", TEXT_COLOR),
+        VoltageState::LowNow => ("LOW VOLT", ACCENT_COLOR),
+        VoltageState::LowSinceBoot => ("VOLT WARN", ACCENT_COLOR),
+        VoltageState::Unknown => ("VOLT: N/D", MUTED_COLOR),
+    };
+    canvas.draw_text_clipped(volt_text, 272, text_y, 44, volt_color, 1);
 }
 
 /// Fixed footer: 4 global hints, y 211..240.

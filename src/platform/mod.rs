@@ -23,6 +23,9 @@ mod linux;
 mod windows;
 
 #[cfg(target_os = "linux")]
+pub mod safe_shutdown;
+
+#[cfg(target_os = "linux")]
 pub fn create() -> Result<Box<dyn Backend>, String> {
     Ok(Box::new(linux::FbBackend::new()?))
 }

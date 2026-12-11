@@ -25,6 +25,7 @@ Portable diagnostics UI for **GPi Case 2W + Raspberry Pi Zero W v1.1** (PiOS Lit
 | `wifi_connect` | Escanea y conecta a redes Wi-Fi usando nmcli |
 | `wifi_survey` | Descubre SSID, selecciona uno y mide señal/curva en tiempo real |
 | `radar` | Radar ADS-B tactico alrededor de Asuncion con zoom y lock-on. |
+| `sat_pass` | Monitor y radar celeste de satelites (ISS, NOAA, METEOR) con SGP4. |
 | `power` | Apagar o reiniciar el sistema desde la UI. |
 
 ## Assets
@@ -93,3 +94,28 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 ```
+
+## Detalles de implementación
+
+### Voltaje del firmware (`get_throttled`)
+La Pi Zero W v1.1 no tiene *fuel gauge* por I2C ni `/sys/class/power_supply/BAT*`. El estado de voltaje se lee del firmware de Raspberry Pi mediante `/sys/devices/platform/soc/soc:firmware/get_throttled` (con fallback a `vcgencmd get_throttled`):
+- `0x0`: `VOLT: OK` (blanco/normal).
+- Bit 0 activo: `LOW VOLT` (naranja, bajo voltaje ahora).
+- Bit 16 activo: `VOLT WARN` (naranja, bajo voltaje desde el arranque).
+Se muestra tanto en el HUD superior como en el módulo `system_monitor`.
+
+### Apagado seguro por GPIO (GPi Case 2W)
+El interruptor físico de la carcasa se vigila en Rust puro con `gpiocdev` sobre `/dev/gpiochip0`:
+- **GPIO 27**: salida en alto, mantiene el latch de alimentación mientras la app está activa.
+- **GPIO 26**: entrada con pull-up, detección de flanco de bajada (0% CPU en reposo).
+Al detectar el flanco (confirmado tras 200 ms de debounce), se muestra `"APAGADO SEGURO..."` en pantalla y se ejecuta `systemctl poweroff` (o `shutdown -h now`).
+
+El instalador (`deploy/install.sh`) agrega el usuario al grupo `gpio`, configura `sudoers` para `poweroff` sin contraseña y deshabilita cualquier servicio legacy de apagado para evitar conflicto en `/dev/gpiochip0`.
+
+### Módulo `sat_pass` (Monitor y Radar Celeste)
+Propagación orbital con `sgp4` y TLEs de CelesTrak. Observador por defecto: Asunción, Paraguay.
+- Skyplot con círculos de 0°/30°/60° de elevación y marcas cardinales.
+- Marcador en tiempo real del satélite seleccionado.
+- Telemetría: AZ, EL, rango, próximo pase (AOS/LOS, elevación máxima, frecuencia de bajada).
+- Controles: Up/Down cambiar satélite, Left/Right simular tiempo (±5 min), A saltar al AOS, START sincronizar TLEs, B volver.
+- TLEs embebidos (ISS, NOAA 15/18/19, METEOR-M2) como fallback offline.

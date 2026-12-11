@@ -25,6 +25,21 @@ pub struct SystemStats {
     pub clock: String,
     pub local_ip: String,
     pub ssid: Option<String>,
+    /// Raspberry Pi firmware throttled/voltage state from `get_throttled`.
+    pub voltage_state: VoltageState,
+}
+
+/// Voltage / throttling state reported by the Raspberry Pi firmware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoltageState {
+    /// Nominal voltage (get_throttled == 0x0).
+    Ok,
+    /// Under-voltage detected right now (bit 0 of get_throttled).
+    LowNow,
+    /// Under-voltage has occurred since boot (bit 16 of get_throttled).
+    LowSinceBoot,
+    /// Firmware interface unavailable (e.g. Windows dev build).
+    Unknown,
 }
 
 impl Default for SystemStats {
@@ -41,6 +56,7 @@ impl Default for SystemStats {
             clock: "--:--".to_string(),
             local_ip: "N/D".to_string(),
             ssid: None,
+            voltage_state: VoltageState::Unknown,
         }
     }
 }
@@ -134,6 +150,7 @@ impl StatsReader {
             clock: Local::now().format("%H:%M").to_string(),
             local_ip,
             ssid,
+            voltage_state: read_voltage_state(),
         }
     }
 
@@ -414,6 +431,51 @@ fn read_battery_charging() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn read_battery_charging() -> bool {
     false
+}
+
+/// Read the raw `get_throttled` value from the Raspberry Pi firmware.
+///
+/// Tries the sysfs firmware node first, then falls back to `vcgencmd get_throttled`.
+/// Returns `None` when the interface is unavailable (e.g. non-Pi hardware, Windows).
+#[cfg(target_os = "linux")]
+fn read_throttled() -> Option<u32> {
+    // New-style sysfs node on PiOS.
+    if let Ok(raw) = std::fs::read_to_string("/sys/devices/platform/soc/soc:firmware/get_throttled")
+    {
+        return u32::from_str_radix(raw.trim(), 16).ok();
+    }
+    // Fallback to vcgencmd.
+    if let Ok(output) = Command::new("vcgencmd").args(["get_throttled"]).output() {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(rest) = text.strip_prefix("throttled=") {
+                return u32::from_str_radix(rest.trim(), 16).ok();
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_throttled() -> Option<u32> {
+    None
+}
+
+/// Derive a human-readable voltage state from the raw throttled value.
+/// - `0x0`: nominal.
+/// - bit 0 set: under-voltage right now.
+/// - bit 16 set: under-voltage has occurred since boot.
+fn read_voltage_state() -> VoltageState {
+    let Some(value) = read_throttled() else {
+        return VoltageState::Unknown;
+    };
+    if value & 0x1 != 0 {
+        return VoltageState::LowNow;
+    }
+    if value & 0x1_0000 != 0 {
+        return VoltageState::LowSinceBoot;
+    }
+    VoltageState::Ok
 }
 
 #[cfg(target_os = "linux")]
@@ -725,4 +787,29 @@ mod tests {
     fn local_ip_is_never_empty() {
         assert!(!local_ip_address().is_empty());
     }
+
+    #[test]
+    fn voltage_state_from_throttled_value() {
+        // Bit 0: under-voltage now.
+        assert_eq!(voltage_state_from_u32(0x1), VoltageState::LowNow);
+        // Bit 16: under-voltage since boot.
+        assert_eq!(voltage_state_from_u32(0x1_0000), VoltageState::LowSinceBoot);
+        // Both bits: now takes precedence.
+        assert_eq!(voltage_state_from_u32(0x1_0001), VoltageState::LowNow);
+        // Nominal.
+        assert_eq!(voltage_state_from_u32(0x0), VoltageState::Ok);
+        assert_eq!(voltage_state_from_u32(0x2), VoltageState::Ok);
+    }
+}
+
+/// Pure helper used by tests: map a raw throttled u32 to a VoltageState.
+#[cfg(test)]
+fn voltage_state_from_u32(value: u32) -> VoltageState {
+    if value & 0x1 != 0 {
+        return VoltageState::LowNow;
+    }
+    if value & 0x1_0000 != 0 {
+        return VoltageState::LowSinceBoot;
+    }
+    VoltageState::Ok
 }

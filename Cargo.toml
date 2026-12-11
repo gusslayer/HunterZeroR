@@ -13,11 +13,20 @@ png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# sgp4 y ureq son puro Rust y compilan en cualquier host (útil para gates
+# de CI en Windows). gpiocdev es Linux-only y va abajo.
+sgp4 = "0.9"
+ureq = "2.11"
+
 # Linux talks to the framebuffer and evdev directly. This avoids SDL/OpenGL
 # entirely, which matters on the Pi Zero W (VideoCore IV, GLES 2.0 only) and
 # makes the binary buildable on a stock PiOS Lite image without extra SDKs.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Linux-only: modern chardev GPIO for safe shutdown.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpiocdev = "0.8"
 
 # On Windows a plain GDI window is used for development. sysinfo supplies the
 # process list for the process monitor; the Linux build reads procfs itself.

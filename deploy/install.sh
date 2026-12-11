@@ -654,6 +654,32 @@ main() {
     warn "  Falta gpiod (gpioset/gpiomon): apagado seguro GPIO deshabilitado."
   fi
 
+  # Asegurar que el usuario ejecute en el grupo gpio para acceso a /dev/gpiochip0.
+  if [[ -n "${SUDO_USER:-}" ]]; then
+    if getent group gpio >/dev/null 2>&1; then
+      usermod -aG gpio "$SUDO_USER" 2>/dev/null ||
+        warn "No se pudo agregar $SUDO_USER al grupo gpio."
+      log "Usuario $SUDO_USER agregado al grupo gpio (requiere volver a iniciar sesión)."
+    fi
+  fi
+
+  # Deshabilitar cualquier servicio legacy de apagado para evitar conflicto
+  # de acceso exclusivo sobre /dev/gpiochip0.
+  if [[ -f /etc/systemd/system/hunterzero-poweroff.service ]]; then
+    as_root systemctl disable --now hunterzero-poweroff.service 2>/dev/null || true
+    as_root rm -f /etc/systemd/system/hunterzero-poweroff.service
+    as_root systemctl daemon-reload
+    log "Servicio legacy hunterzero-poweroff.service deshabilitado."
+  fi
+
+  # Garantizar ejecución sin contraseña de poweroff para el apagado seguro.
+  if ! grep -q "hunterzero" /etc/sudoers 2>/dev/null; then
+    echo "$SUDO_USER ALL=(ALL) NOPASSWD: /sbin/poweroff, /usr/sbin/poweroff, /bin/systemctl poweroff" \
+      | as_root tee /etc/sudoers.d/hunterzero >/dev/null 2>&1 ||
+      warn "No se pudo configurar sudoers para poweroff."
+    log "Regla sudoers para poweroff configurada."
+  fi
+
   log "Verificando estado Wi-Fi/Bluetooth..."
   if require_cmd rfkill; then
     rfkill list || true

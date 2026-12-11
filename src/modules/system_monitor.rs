@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::core::input::Action;
 use crate::core::process_manager::ProcessManager;
-use crate::core::system_stats::{disk_usage_percent, SystemStats};
+use crate::core::system_stats::{disk_usage_percent, SystemStats, VoltageState};
 use crate::core::ui::{
     draw_frame, draw_help, help_capacity, DropdownMenu, HelpSection, ScrollState,
 };
@@ -18,7 +18,7 @@ static HELP: &[HelpSection] = &[
         heading: "LECTURAS LOCALES",
         paragraphs: &[
             "CPU, RAM, temperatura, IP, SSID, Wi-Fi, bateria, disco y hora.",
-            "Temperatura y bateria dependen de lo que exponga el sistema.",
+            "Temperatura depende de lo que exponga el sistema. Voltaje se lee del firmware de Raspberry Pi (get_throttled).",
         ],
     },
     HelpSection {
@@ -125,6 +125,12 @@ impl ToolScreen for SystemMonitorScreen {
             .battery_percent
             .map(|value| format!("{value}%"))
             .unwrap_or_else(|| "N/D".to_string());
+        let voltage = match stats.voltage_state {
+            VoltageState::Ok => "OK".to_string(),
+            VoltageState::LowNow => "BAJO AHORA".to_string(),
+            VoltageState::LowSinceBoot => "BAJO DESDE ARRANQUE".to_string(),
+            VoltageState::Unknown => "N/D".to_string(),
+        };
         let values = [
             format!("CPU: {}%", stats.cpu_percent),
             format!("RAM: {}%", stats.ram_percent),
@@ -141,6 +147,7 @@ impl ToolScreen for SystemMonitorScreen {
                 }
             ),
             format!("BATERIA: {battery}"),
+            format!("VOLTAJE: {voltage}"),
             format!("HORA: {}", stats.clock),
         ];
         for (index, value) in values.iter().enumerate() {

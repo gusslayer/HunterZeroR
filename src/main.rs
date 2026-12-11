@@ -20,6 +20,7 @@ use crate::core::system_stats::{StatsReader, SystemStats};
 use crate::core::ui::{draw_global_footer, draw_global_header, draw_row, ScrollState};
 use crate::gfx::Canvas;
 use crate::modules::{Outcome, ToolScreen};
+use crate::platform::safe_shutdown::SafeShutdown;
 use crate::theme::{
     ACCENT_COLOR, BG_COLOR, CONTENT_BOTTOM, CONTENT_HEIGHT, CONTENT_TOP, ERROR_COLOR, FPS,
     MUTED_COLOR, SCREEN_HEIGHT, SCREEN_WIDTH,
@@ -104,6 +105,8 @@ fn run(root: &Path) -> Result<(), String> {
     let filtered = filtered_indices(menu_filter);
     menu.update(filtered.len(), None);
     let mut alert: Option<(String, Instant)> = None;
+    let mut safe_shutdown = SafeShutdown::new();
+    let mut shutting_down = false;
 
     let frame = Duration::from_nanos(1_000_000_000 / u64::from(FPS.max(1)));
     let mut next_frame = Instant::now();
@@ -115,6 +118,16 @@ fn run(root: &Path) -> Result<(), String> {
     while running {
         processes.update();
 
+        // Vigilancia del interruptor físico de apagado seguro (GPIO 26).
+        if !shutting_down && safe_shutdown.poll_triggered() {
+            shutting_down = true;
+            crate::core::logging::event("WARN", "app", "Safe shutdown activado por GPIO 26");
+            *alert = Some((
+                "APAGADO SEGURO... PULSE B PARA CANCELAR".to_string(),
+                Instant::now(),
+            ));
+        }
+
         if next_stats.elapsed() >= Duration::from_secs(1) {
             stats = stats_reader.read();
             next_stats = Instant::now();
@@ -123,6 +136,36 @@ fn run(root: &Path) -> Result<(), String> {
 
         for action in backend.poll() {
             dirty = true;
+
+            // Manejo de apagado seguro por hardware (GPIO 26).
+            if shutting_down {
+                match action {
+                    Action::Back => {
+                        shutting_down = false;
+                        *alert = None;
+                    }
+                    Action::Open | Action::Start => {
+                        let _ = crate::core::logging::event(
+                            "INFO",
+                            "app",
+                            "Ejecutando poweroff por GPIO 26",
+                        );
+                        let _ = processes.stop();
+                        let _ = std::process::Command::new("systemctl")
+                            .args(["poweroff"])
+                            .spawn()
+                            .or_else(|_| {
+                                std::process::Command::new("shutdown")
+                                    .args(["-h", "now"])
+                                    .spawn()
+                            });
+                        running = false;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             if action == Action::Quit {
                 running = false;
                 break;

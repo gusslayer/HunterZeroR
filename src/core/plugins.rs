@@ -78,6 +78,13 @@ pub const MODULES: &[ModuleInfo] = &[
         category: ModuleCategory::Network,
     },
     ModuleInfo {
+        id: "sat_pass",
+        name: "Sat Pass",
+        description: "Monitor y radar celeste de satelites (ISS, NOAA, METEOR).",
+        icon: "search",
+        category: ModuleCategory::Network,
+    },
+    ModuleInfo {
         id: "logs",
         name: "Logs",
         description: "Visor de logs de aplicacion y ultimo comando ejecutado.",
