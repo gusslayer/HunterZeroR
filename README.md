@@ -24,6 +24,8 @@ Portable diagnostics UI for **GPi Case 2W + Raspberry Pi Zero W v1.1** (PiOS Lit
 | `update` | Ejecuta `deploy/update.sh` y muestra salida |
 | `wifi_connect` | Escanea y conecta a redes Wi-Fi usando nmcli |
 | `wifi_survey` | Descubre SSID, selecciona uno y mide señal/curva en tiempo real |
+| `radar` | Radar ADS-B tactico alrededor de Asuncion con zoom y lock-on. |
+| `power` | Apagar o reiniciar el sistema desde la UI. |
 
 ## Assets
 
@@ -57,7 +59,7 @@ Portable diagnostics UI for **GPi Case 2W + Raspberry Pi Zero W v1.1** (PiOS Lit
     ├── core/        # input, font, logging, plugins, process_manager, state, system_stats, ui, validation
     ├── gfx.rs       # canvas 320x240
     ├── main.rs      # loop, menú, backend
-    ├── modules/     # 11 ToolScreen modules
+    ├── modules/     # 13 ToolScreen modules
     ├── platform/    # linux fbdev+evdev, windows gdi
     └── theme.rs     # colores y layout
 ```

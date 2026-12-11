@@ -468,6 +468,9 @@ fn scan_networks(stop: &AtomicBool) -> WorkerMsg {
     if stop.load(Ordering::SeqCst) {
         return WorkerMsg::Scan(Err("Cancelado.".into()));
     }
+    if stop.load(Ordering::SeqCst) {
+        return WorkerMsg::Scan(Err("Cancelado.".into()));
+    }
     let out = Command::new("nmcli")
         .args([
             "-t",

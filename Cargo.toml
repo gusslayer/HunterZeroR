@@ -35,5 +35,5 @@ windows-sys = { version = "0.59", features = [
 opt-level = 2
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true
