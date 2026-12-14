@@ -124,20 +124,45 @@ impl Tle {
         tles
     }
 
-    /// Descarga TLEs frescos desde CelesTrak (grupos `stations` y `weather`).
+    /// Descarga TLEs frescos desde CelesTrak (stations, weather y starlink).
     /// Ejecutado en un hilo secundario desde el módulo para no bloquear la UI.
     #[cfg(target_os = "linux")]
     pub fn sync_from_celestrak() -> Result<Vec<Self>, String> {
         let mut all = Vec::new();
-        for group in ["stations", "weather"] {
+        for group in ["stations", "weather", "starlink"] {
             let url =
                 format!("https://celestrak.org/NORAD/elements/gp.php?GROUP={group}&FORMAT=tle");
-            let text = ureq::get(&url)
-                .timeout(std::time::Duration::from_secs(15))
+            let response = match ureq::get(&url)
+                .timeout(std::time::Duration::from_secs(20))
                 .call()
-                .map_err(|e| format!("CelesTrak {group}: {e}"))?
-                .into_string()
-                .map_err(|e| format!("CelesTrak {group} respuesta: {e}"))?;
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if group == "starlink" {
+                        crate::core::logging::event(
+                            "WARN",
+                            "sat_pass",
+                            &format!("CelesTrak {group}: {e}"),
+                        );
+                        continue;
+                    }
+                    return Err(format!("CelesTrak {group}: {e}"));
+                }
+            };
+            let text = match response.into_string() {
+                Ok(t) => t,
+                Err(e) => {
+                    if group == "starlink" {
+                        crate::core::logging::event(
+                            "WARN",
+                            "sat_pass",
+                            &format!("CelesTrak {group} respuesta: {e}"),
+                        );
+                        continue;
+                    }
+                    return Err(format!("CelesTrak {group} respuesta: {e}"));
+                }
+            };
             let lines: Vec<&str> = text.lines().collect();
             let mut i = 0;
             while i + 2 < lines.len() {

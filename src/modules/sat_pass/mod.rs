@@ -19,7 +19,7 @@ use crate::theme::*;
 
 use super::{Outcome, ToolScreen};
 
-use self::orbit::{Observer, Satellite, SatellitePass};
+use self::orbit::{Observer, Satellite, SatellitePass, OBSERVER_LAT, OBSERVER_LON};
 use self::tle::Tle;
 
 mod orbit;
@@ -31,7 +31,7 @@ static HELP: &[HelpSection] = &[
     HelpSection {
         heading: "SAT PASS",
         paragraphs: &[
-            "Radar celestial: sigue el próximo pase de ISS, NOAA y otros satélites.",
+            "Mapa mundial: muestra la órbita/posición actual del satélite seleccionado.",
             "Los TLEs se cargan desde state/tle/satellites.tle o fallback embebido.",
             "START descarga TLEs frescos desde CelesTrak en segundo plano.",
         ],
@@ -171,10 +171,12 @@ impl SatPassScreen {
         self.sync_error = None;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
+        let observer = self.observer;
         thread::Builder::new()
             .name("sat-tle-sync".to_string())
             .spawn(move || {
-                let result = Tle::sync_from_celestrak();
+                let result =
+                    Tle::sync_from_celestrak().map(|tles| filter_satellites(tles, &observer));
                 let _ = tx.send(TleSyncMsg { result });
             })
             .ok();
@@ -342,12 +344,21 @@ impl ToolScreen for SatPassScreen {
     }
 
     fn sync(&mut self, _processes: &mut ProcessManager) {
-        // Extraer el mensaje propiedad antes de tomar &mut self, para evitar
-        // mantener &self.rx prestado mientras se muta apply_sync_result / self.rx.
-        let msg = self.rx.as_ref().and_then(|rx| rx.try_recv().ok());
-        if let Some(msg) = msg {
-            self.apply_sync_result(msg);
-            self.rx = None;
+        if let Some(rx) = self.rx.as_ref() {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    self.apply_sync_result(msg);
+                    self.rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.syncing = false;
+                    self.sync_error =
+                        Some("Sync interrumpido (sin respuesta del hilo)".to_string());
+                    self.rx = None;
+                    logging::event("WARN", "sat_pass", "Hilo de sync TLE terminó sin resultado");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
         if self.phase == Phase::Skyplot
             && !self.syncing
@@ -391,6 +402,9 @@ impl ToolScreen for SatPassScreen {
                 MUTED_COLOR,
                 1,
             );
+            if let Some(ref err) = self.sync_error {
+                canvas.draw_text_clipped(err, 16, 80, 288, ERROR_COLOR, 1);
+            }
             return;
         }
 
@@ -399,12 +413,7 @@ impl ToolScreen for SatPassScreen {
             return;
         }
 
-        // draw_skyplot y draw_telemetry solo leen; los llamamos en secuencia.
-        // draw_skyplot necesita &mut para state_at; draw_telemetry usa last_pass (solo lectura).
-        // Para evitar préstamo múltiple, dibujamos skyplot primero (usa &mut),
-        // luego telemetría (usa &self sobre last_pass).
-        self.draw_skyplot(canvas);
-        self.draw_telemetry(canvas);
+        self.draw_world_map(canvas);
     }
 
     fn close(&mut self, _processes: &mut ProcessManager) {
@@ -424,14 +433,10 @@ impl SatPassScreen {
             canvas.draw_text_clipped(&line, 16, y, 288, color, 1);
             y += 18;
         }
-        canvas.draw_text_clipped(
-            "Up/Down: elegir  A: ver cielo",
-            16,
-            194,
-            288,
-            MUTED_COLOR,
-            1,
-        );
+        if let Some(ref err) = self.sync_error {
+            canvas.draw_text_clipped(err, 16, 176, 288, ERROR_COLOR, 1);
+        }
+        canvas.draw_text_clipped("Up/Down: elegir  A: ver mapa", 16, 194, 288, MUTED_COLOR, 1);
         canvas.draw_text_clipped(
             "START: sincronizar TLEs  B: salir",
             16,
@@ -442,139 +447,165 @@ impl SatPassScreen {
         );
     }
 
-    fn draw_skyplot(&mut self, canvas: &mut Canvas) {
-        // Panel izquierdo: skyplot ~170×170 px, centrado en (95, 115).
-        let cx = 95i32;
-        let cy = 115i32;
-        let horizon_r = 70i32; // 0° elevación (horizonte)
-        let r30 = 45i32; // 30° elevación
-        let r60 = 20i32; // 60° elevación
+    fn draw_world_map(&mut self, canvas: &mut Canvas) {
+        let map_x = 4i32;
+        let map_y = CONTENT_TOP + 2;
+        let map_w = 312i32;
+        let map_h = 132i32;
 
-        // Círculos concéntricos (usando rectángulos golpeados por la API de gfx).
-        canvas.stroke_rect(
-            cx - horizon_r,
-            cy - horizon_r,
-            horizon_r * 2,
-            horizon_r * 2,
-            GRID_COLOR,
-        );
-        canvas.stroke_rect(cx - r30, cy - r30, r30 * 2, r30 * 2, GRID_COLOR);
-        canvas.stroke_rect(cx - r60, cy - r60, r60 * 2, r60 * 2, GRID_COLOR);
+        // Fondo y marco del mapa.
+        canvas.fill_rect(map_x, map_y, map_w, map_h, BG_COLOR);
+        canvas.stroke_rect(map_x, map_y, map_w, map_h, GRID_COLOR);
 
-        // Marcas cardinales.
-        canvas.draw_text_clipped("N", cx - 4, cy - horizon_r - 10, 8, ACCENT_COLOR, 1);
-        canvas.draw_text_clipped("S", cx - 4, cy + horizon_r + 2, 8, ACCENT_COLOR, 1);
-        canvas.draw_text_clipped("O", cx - horizon_r - 10, cy - 4, 8, ACCENT_COLOR, 1);
-        canvas.draw_text_clipped("E", cx + horizon_r + 2, cy - 4, 8, ACCENT_COLOR, 1);
+        // Grilla (ecuador, trópicos, meridianos).
+        for lat in [-60, -30, 0, 30, 60] {
+            let (_x, y) = project_latlon(lat as f64, 0.0, map_x, map_y, map_w, map_h);
+            canvas.line(map_x, y, map_x + map_w - 1, y, GRID_COLOR);
+        }
+        for lon in [-120, -60, 0, 60, 120] {
+            let (x, _y) = project_latlon(0.0, lon as f64, map_x, map_y, map_w, map_h);
+            canvas.line(x, map_y, x, map_y + map_h - 1, GRID_COLOR);
+        }
 
-        // Copiar observador e instante antes del préstamo mutable de `satellites`
-        // (state_at necesita &self.observer y &self para el tiempo simulado).
+        // Posición del observador.
+        let (ox, oy) = project_latlon(OBSERVER_LAT, OBSERVER_LON, map_x, map_y, map_w, map_h);
+        canvas.fill_rect(ox - 1, oy - 1, 3, 3, SUCCESS_COLOR);
+
         let observer = self.observer;
         let seconds = self.seconds_since_epoch();
-        // Marcador actual del satélite seleccionado.
+        let selected_name = self
+            .satellites
+            .get(self.selected)
+            .map(|s| s.tle.name.clone())
+            .unwrap_or_else(|| "-".to_string());
+        let mut current_latlon: Option<(f64, f64)> = None;
+        let mut current_visible = false;
+
+        // Track de órbita (-90 min a +90 min) y posición actual.
         if let Some(sat) = self.satellites.get_mut(self.selected) {
-            if let Ok(state) = sat.state_at(&observer, seconds) {
-                let az_rad = state.coords.az_deg.to_radians();
-                let el_factor = (90.0 - state.coords.el_deg) / 90.0;
-                let rx = (az_rad.sin() * el_factor * horizon_r as f64) as i32;
-                let ry = -(az_rad.cos() * el_factor * horizon_r as f64) as i32;
-                canvas.fill_rect(cx + rx - 2, cy + ry - 2, 5, 5, ACCENT_COLOR);
-                canvas.draw_text_clipped(
-                    &sat.tle.name,
-                    cx + rx + 6,
-                    cy + ry - 4,
-                    80,
-                    if state.visible {
-                        TEXT_COLOR
+            let mut prev: Option<(i32, i32)> = None;
+            let mut t = -90i32;
+            while t <= 90 {
+                let ts = seconds + (t as f64) * 60.0;
+                if let Ok(state) = sat.state_at(&observer, ts) {
+                    let (px, py) =
+                        project_latlon(state.lat_deg, state.lon_deg, map_x, map_y, map_w, map_h);
+                    if t == 0 {
+                        current_latlon = Some((state.lat_deg, state.lon_deg));
+                        current_visible = state.visible;
                     } else {
-                        MUTED_COLOR
-                    },
-                    1,
-                );
+                        // Evitar línea larga al cruzar antimeridiano.
+                        if let Some((ppx, ppy)) = prev {
+                            if (ppx - px).abs() < map_w / 2 {
+                                canvas.line(ppx, ppy, px, py, MUTED_COLOR);
+                            }
+                        }
+                        canvas.set_pixel(px, py, MUTED_COLOR);
+                    }
+                    prev = Some((px, py));
+                }
+                t += 5;
+            }
+
+            if let Some((lat, lon)) = current_latlon {
+                let (px, py) = project_latlon(lat, lon, map_x, map_y, map_w, map_h);
+                let color = if current_visible {
+                    ACCENT_COLOR
+                } else {
+                    TEXT_COLOR
+                };
+                canvas.fill_rect(px - 2, py - 2, 5, 5, color);
+                canvas.draw_text_clipped(&selected_name, px + 4, py - 4, 100, color, 1);
+                // Línea de rango visual aproximada (solo indicador local).
+                canvas.line(ox, oy, px, py, GRID_COLOR);
             }
         }
-    }
 
-    fn draw_telemetry(&self, canvas: &mut Canvas) {
-        // Panel derecho.
-        let tx = 190i32;
-        let mut y = 40i32;
+        // Panel de info inferior.
+        let info_y = map_y + map_h + 4;
+        canvas.draw_text_clipped(
+            &format!("SAT: {}", selected_name),
+            4,
+            info_y,
+            180,
+            ACCENT_COLOR,
+            1,
+        );
 
-        if let Some(sat) = self.satellites.get(self.selected) {
-            canvas.draw_text_clipped("SATÉLITE", tx, y, 120, ACCENT_COLOR, 1);
-            y += 12;
-            canvas.draw_text_clipped(&sat.tle.name, tx, y, 120, TEXT_COLOR, 1);
-            y += 14;
+        if let Some((lat, lon)) = current_latlon {
             canvas.draw_text_clipped(
-                &format!("NORAD: {}", sat.tle.norad_id),
-                tx,
-                y,
-                120,
-                MUTED_COLOR,
-                1,
-            );
-            y += 22;
-        }
-
-        // current_state devuelve None porque state_at necesita &mut; usamos last_pass.
-        if let Some(pass) = &self.last_pass {
-            canvas.draw_text_clipped("PRÓXIMO PASE VISIBLE", tx, y, 120, ACCENT_COLOR, 1);
-            y += 12;
-            let aos_str = format_unix_time(pass.aos_unix);
-            canvas.draw_text_clipped(&format!("AOS: {aos_str}"), tx, y, 120, TEXT_COLOR, 1);
-            y += 14;
-            let los_str = format_unix_time(pass.los_unix);
-            canvas.draw_text_clipped(&format!("LOS: {los_str}"), tx, y, 120, TEXT_COLOR, 1);
-            y += 14;
-            canvas.draw_text_clipped(
-                &format!("MAX EL: {:.0}°", pass.max_el_deg),
-                tx,
-                y,
-                120,
+                &format!("LAT:{:>6.1} LON:{:>7.1}", lat, lon),
+                4,
+                info_y + 12,
+                180,
                 TEXT_COLOR,
                 1,
             );
-            y += 14;
             canvas.draw_text_clipped(
-                &format!("AZ MAX: {:.0}°", pass.max_el_az_deg),
-                tx,
-                y,
-                120,
-                TEXT_COLOR,
-                1,
-            );
-            y += 14;
-            canvas.draw_text_clipped(
-                &format!("DOWN: {:.3} MHz", pass.downlink_mhz),
-                tx,
-                y,
-                120,
-                if pass.downlink_mhz > 0.0 {
+                if current_visible {
+                    "VISIBLE"
+                } else {
+                    "NO VISIBLE"
+                },
+                4,
+                info_y + 24,
+                100,
+                if current_visible {
                     SUCCESS_COLOR
                 } else {
                     MUTED_COLOR
                 },
                 1,
             );
-            y += 22;
         } else {
-            canvas.draw_text_clipped("PRÓXIMO PASE", tx, y, 120, ACCENT_COLOR, 1);
-            y += 12;
-            canvas.draw_text_clipped("Sin pase visible (7d)", tx, y, 120, MUTED_COLOR, 1);
-            y += 22;
+            canvas.draw_text_clipped("Sin posicion", 4, info_y + 12, 180, MUTED_COLOR, 1);
         }
 
-        // Indicador de simulación.
+        let pass_x = 168i32;
+        if let Some(pass) = &self.last_pass {
+            canvas.draw_text_clipped("PROX PASE", pass_x, info_y, 148, ACCENT_COLOR, 1);
+            canvas.draw_text_clipped(
+                &format!(
+                    "AOS {} LOS {}",
+                    format_unix_time(pass.aos_unix),
+                    format_unix_time(pass.los_unix)
+                ),
+                pass_x,
+                info_y + 12,
+                148,
+                TEXT_COLOR,
+                1,
+            );
+            canvas.draw_text_clipped(
+                &format!("MAX {:.0}°  {:.3}MHz", pass.max_el_deg, pass.downlink_mhz),
+                pass_x,
+                info_y + 24,
+                148,
+                MUTED_COLOR,
+                1,
+            );
+        } else {
+            canvas.draw_text_clipped("PROX PASE", pass_x, info_y, 148, ACCENT_COLOR, 1);
+            canvas.draw_text_clipped(
+                "Sin pase visible (7d)",
+                pass_x,
+                info_y + 12,
+                148,
+                MUTED_COLOR,
+                1,
+            );
+        }
+
         match self.sim_mode {
             SimMode::Real => {
-                canvas.draw_text_clipped("TIEMPO: REAL", tx, y, 120, MUTED_COLOR, 1);
+                canvas.draw_text_clipped("TIEMPO REAL", pass_x, info_y + 36, 148, MUTED_COLOR, 1);
             }
             SimMode::Offset(secs) => {
                 canvas.draw_text_clipped(
-                    &format!("SIM: {:+} min", secs / 60),
-                    tx,
-                    y,
-                    120,
+                    &format!("SIM {:+} min", secs / 60),
+                    pass_x,
+                    info_y + 36,
+                    148,
                     ACCENT_COLOR,
                     1,
                 );
@@ -582,14 +613,13 @@ impl SatPassScreen {
         }
 
         canvas.draw_text_clipped(
-            "Up/Dn: sat  Lft/Rgt: tiempo  A: AOS",
-            tx,
-            190,
-            120,
+            "Up/Dn sat  Lf/Rg tiempo  A AOS  START sync  B menu",
+            4,
+            208,
+            312,
             MUTED_COLOR,
             1,
         );
-        canvas.draw_text_clipped("START: sync TLEs  B: menú", tx, 204, 120, MUTED_COLOR, 1);
     }
 }
 
@@ -599,4 +629,38 @@ fn format_unix_time(unix: i64) -> String {
     let hh = (total_min % 1440) / 60;
     let mm = total_min % 60;
     format!("{hh:02}:{mm:02}")
+}
+
+fn project_latlon(lat: f64, lon: f64, x0: i32, y0: i32, w: i32, h: i32) -> (i32, i32) {
+    let lon = lon.clamp(-180.0, 180.0);
+    let lat = lat.clamp(-90.0, 90.0);
+    let x = x0 + ((lon + 180.0) / 360.0 * (w - 1) as f64) as i32;
+    let y = y0 + ((90.0 - lat) / 180.0 * (h - 1) as f64) as i32;
+    (x, y)
+}
+
+fn filter_satellites(tles: Vec<Tle>, observer: &Observer) -> Vec<Tle> {
+    let mut keep: Vec<Tle> = Vec::new();
+    let mut starlink: Vec<(f64, Tle)> = Vec::new();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    for tle in tles {
+        let name_up = tle.name.to_ascii_uppercase();
+        if name_up.contains("STARLINK") {
+            if let Ok(sat) = Satellite::new(tle.clone()) {
+                if let Ok(state) = sat.state_at(observer, now) {
+                    // Menor score = mejor (más alto sobre el horizonte ahora).
+                    starlink.push((-state.coords.el_deg, tle));
+                }
+            }
+        } else {
+            keep.push(tle);
+        }
+    }
+    starlink.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    const MAX_STARLINK: usize = 15;
+    keep.extend(starlink.into_iter().take(MAX_STARLINK).map(|(_, tle)| tle));
+    keep
 }

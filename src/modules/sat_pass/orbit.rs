@@ -41,6 +41,10 @@ pub struct SatelliteState {
     pub coords: HorizonCoords,
     /// ¿Está visible (EL > VISIBLE_ELEVATION_DEG)?
     pub visible: bool,
+    /// Latitud del subpunto del satélite (grados).
+    pub lat_deg: f64,
+    /// Longitud del subpunto del satélite (grados).
+    pub lon_deg: f64,
 }
 
 /// Un pase visible del satélite sobre el horizonte del observador.
@@ -105,8 +109,14 @@ impl Satellite {
         let [x, y, z] = prediction.position;
         let coords = teme_to_topocentric(x, y, z, observer, seconds_since_epoch);
         let visible = coords.el_deg > VISIBLE_ELEVATION_DEG;
+        let (lat_deg, lon_deg) = teme_to_geodetic(x, y, z, seconds_since_epoch);
 
-        Ok(SatelliteState { coords, visible })
+        Ok(SatelliteState {
+            coords,
+            visible,
+            lat_deg,
+            lon_deg,
+        })
     }
 
     /// Busca el próximo pase visible (`EL > 15°`) comenzando en `start_unix`.
@@ -190,6 +200,21 @@ impl Default for Observer {
             alt_m: OBSERVER_ALT,
         }
     }
+}
+
+/// Convierte posición TEME (km) a lat/lon geodésica aproximada (grados).
+fn teme_to_geodetic(x_teme: f64, y_teme: f64, z_teme: f64, seconds_since_epoch: f64) -> (f64, f64) {
+    let jd = 2440587.5 + seconds_since_epoch / 86400.0;
+    let gst = gst_rad(jd);
+    let cos_g = gst.cos();
+    let sin_g = gst.sin();
+    let x_ecef = x_teme * cos_g + y_teme * sin_g;
+    let y_ecef = -x_teme * sin_g + y_teme * cos_g;
+    let z_ecef = z_teme;
+    let lon = y_ecef.atan2(x_ecef).to_degrees();
+    let hyp = (x_ecef * x_ecef + y_ecef * y_ecef).sqrt();
+    let lat = z_ecef.atan2(hyp * (1.0 - EARTH_FLATTENING)).to_degrees();
+    (lat, lon)
 }
 
 /// Convierte coordenadas TEME (km) a topocéntricas (azimut, elevación, rango).
