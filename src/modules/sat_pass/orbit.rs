@@ -9,6 +9,7 @@
 //!   - `constants.propagate(minutos_desde_epoca)` para obtener la posición TEME
 
 use crate::modules::sat_pass::tle::Tle;
+use chrono::{TimeZone, Utc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Latitud del observador (Asunción, PY).
@@ -83,12 +84,12 @@ impl Satellite {
             tle.line1.as_bytes(),
             tle.line2.as_bytes(),
         )
-        .map_err(|e| format!("SGP4 parse TLE: {e}"))?;
+        .map_err(|e| format!("SGP4 parse TLE: {e:?}"))?;
 
-        let epoch_unix = elements.datetime.and_utc().timestamp();
+        let epoch_unix = Utc.from_utc_datetime(&elements.datetime).timestamp();
 
         let constants =
-            sgp4::Constants::from_elements(&elements).map_err(|e| format!("SGP4 init: {e}"))?;
+            sgp4::Constants::from_elements(&elements).map_err(|e| format!("SGP4 init: {e:?}"))?;
 
         Ok(Satellite {
             tle,
@@ -120,7 +121,7 @@ impl Satellite {
         let prediction = self
             .constants
             .propagate(minutes_since_epoch)
-            .map_err(|e| format!("SGP4 propagate: {e}"))?;
+            .map_err(|e| format!("SGP4 propagate: {e:?}"))?;
 
         let [x, y, z] = prediction.position;
         let coords = teme_to_topocentric(x, y, z, observer, seconds_since_epoch);

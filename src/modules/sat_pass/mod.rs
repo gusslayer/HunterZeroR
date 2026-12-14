@@ -356,11 +356,12 @@ impl ToolScreen for SatPassScreen {
     }
 
     fn sync(&mut self, _processes: &mut ProcessManager) {
-        if let Some(rx) = &self.rx {
-            if let Ok(msg) = rx.try_recv() {
-                self.apply_sync_result(msg);
-                self.rx = None;
-            }
+        // Extraer el mensaje propiedad antes de tomar &mut self, para evitar
+        // mantener &self.rx prestado mientras se muta apply_sync_result / self.rx.
+        let msg = self.rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(msg) = msg {
+            self.apply_sync_result(msg);
+            self.rx = None;
         }
     }
 
@@ -464,9 +465,13 @@ impl SatPassScreen {
         canvas.draw_text_clipped("O", cx - horizon_r - 10, cy - 4, 8, ACCENT_COLOR, 1);
         canvas.draw_text_clipped("E", cx + horizon_r + 2, cy - 4, 8, ACCENT_COLOR, 1);
 
+        // Copiar observador e instante antes del préstamo mutable de `satellites`
+        // (state_at necesita &self.observer y &self para el tiempo simulado).
+        let observer = self.observer;
+        let seconds = self.seconds_since_epoch();
         // Marcador actual del satélite seleccionado.
         if let Some(sat) = self.satellites.get_mut(self.selected) {
-            if let Ok(state) = sat.state_at(&self.observer, self.seconds_since_epoch()) {
+            if let Ok(state) = sat.state_at(&observer, seconds) {
                 let az_rad = state.coords.az_deg.to_radians();
                 let el_factor = (90.0 - state.coords.el_deg) / 90.0;
                 let rx = (az_rad.sin() * el_factor * horizon_r as f64) as i32;

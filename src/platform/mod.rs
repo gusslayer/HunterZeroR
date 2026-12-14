@@ -22,7 +22,6 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(target_os = "linux")]
 pub mod safe_shutdown;
 
 #[cfg(target_os = "linux")]
