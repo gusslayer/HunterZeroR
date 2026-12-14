@@ -522,7 +522,7 @@ impl SatPassScreen {
         }
 
         // Costa/continentes (mapa mundial estilo radar).
-        let map_color = Color::new(70, 130, 170);
+        let map_color = rgb(70, 130, 170);
         for line in &self.map_lines {
             if line.points.len() < 2 {
                 continue;
