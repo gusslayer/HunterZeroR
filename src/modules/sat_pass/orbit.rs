@@ -10,7 +10,6 @@
 
 use crate::modules::sat_pass::tle::Tle;
 use chrono::{TimeZone, Utc};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Latitud del observador (Asunción, PY).
 pub const OBSERVER_LAT: f64 = -25.2637;
@@ -103,20 +102,15 @@ impl Satellite {
         self.epoch_unix
     }
 
-    /// Calcula la posición del satélite en el instante actual.
-    /// `seconds_since_epoch` es segundos desde Unix epoch (usado para el GST).
+    /// Calcula la posición del satélite en el instante solicitado.
+    /// `seconds_since_epoch` es segundos desde Unix epoch (UTC).
     pub fn state_at(
         &self,
         observer: &Observer,
         seconds_since_epoch: f64,
     ) -> Result<SatelliteState, String> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-
-        // Minutos desde la época del TLE hasta ahora (SGP4 usa minutos).
-        let minutes_since_epoch = (now as f64 - self.epoch_unix as f64) / 60.0;
+        // Minutos desde la época del TLE hasta el instante solicitado (SGP4 usa minutos).
+        let minutes_since_epoch = (seconds_since_epoch - self.epoch_unix as f64) / 60.0;
 
         let prediction = self
             .constants
@@ -129,7 +123,7 @@ impl Satellite {
         let visible = coords.el_deg > VISIBLE_ELEVATION_DEG;
 
         Ok(SatelliteState {
-            norad_id: self.tle.norad_id as u32,
+            norad_id: self.tle.norad_id,
             name: self.tle.name.clone(),
             coords,
             above_horizon,
@@ -237,8 +231,8 @@ fn teme_to_topocentric(
     let lat_rad = observer.lat_deg.to_radians();
     let lon_rad = observer.lon_deg.to_radians();
 
-    // Fecha juliana aproximada a partir de segundos desde Unix epoch.
-    let jd = 2451545.0 + seconds_since_epoch / 86400.0;
+    // Fecha juliana a partir de segundos desde Unix epoch (1970-01-01 00:00:00 UTC = JD 2440587.5).
+    let jd = 2440587.5 + seconds_since_epoch / 86400.0;
     let gst = gst_rad(jd);
 
     // TEME → ECEF (rotación alrededor del eje Z por GST).

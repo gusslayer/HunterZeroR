@@ -19,7 +19,7 @@ use crate::theme::*;
 
 use super::{Outcome, ToolScreen};
 
-use self::orbit::{Observer, Satellite, SatellitePass, SatelliteState};
+use self::orbit::{Observer, Satellite, SatellitePass};
 use self::tle::Tle;
 
 mod orbit;
@@ -60,9 +60,7 @@ enum SimMode {
 }
 
 struct TleSyncMsg {
-    ok: bool,
-    count: usize,
-    error: Option<String>,
+    result: Result<Vec<Tle>, String>,
 }
 
 pub struct SatPassScreen {
@@ -71,7 +69,6 @@ pub struct SatPassScreen {
     selected: usize,
     observer: Observer,
     sim_mode: SimMode,
-    last_sync: Instant,
     help_scroll: ScrollState,
     last_pass: Option<SatellitePass>,
     last_pass_computed_at: Instant,
@@ -84,18 +81,17 @@ impl SatPassScreen {
     pub fn new() -> Self {
         let observer = Observer::default();
         let satellites = Self::load_satellites();
-        let selected = if satellites.is_empty() { 0 } else { 0 };
 
         Self {
             phase: Phase::Menu,
             satellites,
-            selected,
+            selected: 0,
             observer,
             sim_mode: SimMode::Real,
-            last_sync: Instant::now(),
             help_scroll: ScrollState::new(help_capacity()),
             last_pass: None,
-            last_pass_computed_at: Instant::now(),
+            // Permite que el primer cálculo se ejecute de inmediato.
+            last_pass_computed_at: Instant::now() - Duration::from_secs(10),
             rx: None,
             syncing: false,
             sync_error: None,
@@ -152,11 +148,7 @@ impl SatPassScreen {
         if self.satellites.is_empty() {
             return;
         }
-        let now = Instant::now();
-        if now.duration_since(self.last_pass_computed_at) < Duration::from_secs(2) {
-            return;
-        }
-        self.last_pass_computed_at = now;
+        self.last_pass_computed_at = Instant::now();
 
         let start_unix = Self::now_unix();
         let observer = self.observer;
@@ -177,69 +169,47 @@ impl SatPassScreen {
         }
         self.syncing = true;
         self.sync_error = None;
-        self.rx = None;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        let tx2 = tx.clone();
         thread::Builder::new()
             .name("sat-tle-sync".to_string())
             .spawn(move || {
                 let result = Tle::sync_from_celestrak();
-                let _ = tx2.send(TleSyncMsg {
-                    ok: result.is_ok(),
-                    count: result.as_ref().map(|v| v.len()).unwrap_or(0),
-                    error: result.err(),
-                });
+                let _ = tx.send(TleSyncMsg { result });
             })
             .ok();
     }
 
     fn apply_sync_result(&mut self, msg: TleSyncMsg) {
         self.syncing = false;
-        if msg.ok {
-            match Tle::sync_from_celestrak() {
-                Ok(tles) => {
-                    self.satellites = Self::build_satellites(tles);
+        match msg.result {
+            Ok(tles) => {
+                let count = tles.len();
+                if let Err(e) = Tle::save_cache(Path::new(TLE_CACHE_PATH), &tles) {
+                    logging::event(
+                        "WARN",
+                        "sat_pass",
+                        &format!("No se pudo guardar caché TLE: {e}"),
+                    );
                 }
-                Err(e) => {
-                    self.sync_error = Some(e.clone());
-                    logging::event("WARN", "sat_pass", &format!("Re-sync TLE: {e}"));
-                    return;
+                self.satellites = Self::build_satellites(tles);
+                if self.satellites.is_empty() {
+                    self.satellites = Self::load_satellites();
                 }
+                self.selected = self.selected.min(self.satellites.len().saturating_sub(1));
+                self.last_pass = None;
+                self.last_pass_computed_at = Instant::now() - Duration::from_secs(10);
+                logging::event(
+                    "INFO",
+                    "sat_pass",
+                    &format!("TLEs sincronizados: {count} satélites"),
+                );
             }
-            if self.satellites.is_empty() {
-                self.satellites = Self::load_satellites();
+            Err(e) => {
+                logging::event("WARN", "sat_pass", &format!("Sync TLE: {e}"));
+                self.sync_error = Some(e);
             }
-            self.selected = self.selected.min(self.satellites.len().saturating_sub(1));
-            logging::event(
-                "INFO",
-                "sat_pass",
-                &format!("TLEs sincronizados: {} satélites", msg.count),
-            );
-        } else {
-            self.sync_error = msg.error;
-            logging::event(
-                "WARN",
-                "sat_pass",
-                &format!("Sync TLE: {:?}", self.sync_error),
-            );
         }
-    }
-
-    fn current_state(&self) -> Option<SatelliteState> {
-        if self.satellites.is_empty() {
-            return None;
-        }
-        let seconds = self.seconds_since_epoch();
-        if let Some(sat) = self.satellites.get(self.selected) {
-            // state_at necesita &mut self, así que clonamos el satélite para leer.
-            // SGP4 no es Clone; usamos un enfoque alternativo: no podemos llamar
-            // state_at sin &mut. Por ahora devolvemos None y dejamos que
-            // last_pass (calculado en compute_pass con &mut) sea la fuente de verdad.
-            let _ = sat;
-            let _ = seconds;
-        }
-        None
     }
 }
 
@@ -281,9 +251,15 @@ impl ToolScreen for SatPassScreen {
                     }
                     Outcome::Stay
                 }
-                Action::Open | Action::Start => {
+                Action::Open => {
                     self.phase = Phase::Skyplot;
+                    self.last_pass = None;
+                    self.last_pass_computed_at = Instant::now() - Duration::from_secs(10);
                     self.compute_pass();
+                    Outcome::Stay
+                }
+                Action::Start => {
+                    self.start_tle_sync();
                     Outcome::Stay
                 }
                 Action::Back => Outcome::Close,
@@ -295,6 +271,7 @@ impl ToolScreen for SatPassScreen {
                         self.selected =
                             (self.selected + self.satellites.len() - 1) % self.satellites.len();
                         self.last_pass = None;
+                        self.last_pass_computed_at = Instant::now() - Duration::from_secs(10);
                     }
                     Outcome::Stay
                 }
@@ -302,6 +279,7 @@ impl ToolScreen for SatPassScreen {
                     if !self.satellites.is_empty() {
                         self.selected = (self.selected + 1) % self.satellites.len();
                         self.last_pass = None;
+                        self.last_pass_computed_at = Instant::now() - Duration::from_secs(10);
                     }
                     Outcome::Stay
                 }
@@ -311,6 +289,7 @@ impl ToolScreen for SatPassScreen {
                         SimMode::Offset(offset) => self.sim_mode = SimMode::Offset(offset - 300),
                     }
                     self.last_pass = None;
+                    self.last_pass_computed_at = Instant::now() - Duration::from_secs(10);
                     Outcome::Stay
                 }
                 Action::Right => {
@@ -319,16 +298,22 @@ impl ToolScreen for SatPassScreen {
                         SimMode::Offset(offset) => self.sim_mode = SimMode::Offset(offset + 300),
                     }
                     self.last_pass = None;
+                    self.last_pass_computed_at = Instant::now() - Duration::from_secs(10);
                     Outcome::Stay
                 }
-                Action::Open | Action::Start => {
+                Action::Open => {
                     if let Some(pass) = &self.last_pass {
                         let offset = pass.aos_unix - Self::now_unix();
                         self.sim_mode = SimMode::Offset(offset);
-                        self.last_pass = None;
                     } else {
                         self.sim_mode = SimMode::Real;
                     }
+                    self.last_pass = None;
+                    self.last_pass_computed_at = Instant::now() - Duration::from_secs(10);
+                    Outcome::Stay
+                }
+                Action::Start => {
+                    self.start_tle_sync();
                     Outcome::Stay
                 }
                 Action::Back => {
@@ -363,6 +348,14 @@ impl ToolScreen for SatPassScreen {
         if let Some(msg) = msg {
             self.apply_sync_result(msg);
             self.rx = None;
+        }
+        if self.phase == Phase::Skyplot
+            && !self.syncing
+            && self.last_pass.is_none()
+            && !self.satellites.is_empty()
+            && self.last_pass_computed_at.elapsed() >= Duration::from_secs(2)
+        {
+            self.compute_pass();
         }
     }
 
@@ -432,14 +425,21 @@ impl SatPassScreen {
             y += 18;
         }
         canvas.draw_text_clipped(
-            "Up/Down: elegir  A/START: ver cielo",
+            "Up/Down: elegir  A: ver cielo",
             16,
             194,
             288,
             MUTED_COLOR,
             1,
         );
-        canvas.draw_text_clipped("START: sincronizar TLEs", 16, 210, 288, MUTED_COLOR, 1);
+        canvas.draw_text_clipped(
+            "START: sincronizar TLEs  B: salir",
+            16,
+            210,
+            288,
+            MUTED_COLOR,
+            1,
+        );
     }
 
     fn draw_skyplot(&mut self, canvas: &mut Canvas) {
@@ -560,7 +560,7 @@ impl SatPassScreen {
         } else {
             canvas.draw_text_clipped("PRÓXIMO PASE", tx, y, 120, ACCENT_COLOR, 1);
             y += 12;
-            canvas.draw_text_clipped("Calculando...", tx, y, 120, MUTED_COLOR, 1);
+            canvas.draw_text_clipped("Sin pase visible (7d)", tx, y, 120, MUTED_COLOR, 1);
             y += 22;
         }
 

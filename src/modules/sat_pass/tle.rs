@@ -69,6 +69,24 @@ impl Tle {
         Ok(tles)
     }
 
+    /// Guarda TLEs en caché local (formato 3 líneas por satélite).
+    pub fn save_cache(path: &Path, tles: &[Self]) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("No se pudo crear dir de caché TLE: {e}"))?;
+        }
+        let mut out = String::new();
+        for tle in tles {
+            out.push_str(tle.name.trim());
+            out.push('\n');
+            out.push_str(tle.line1.trim());
+            out.push('\n');
+            out.push_str(tle.line2.trim());
+            out.push('\n');
+        }
+        std::fs::write(path, out).map_err(|e| format!("No se pudo escribir caché TLE: {e}"))
+    }
+
     /// TLEs embebidos como fallback para operar sin internet.
     /// Incluye ISS (ZARYA), NOAA 15, NOAA 18, NOAA 19 y METEOR-M2.
     pub const EMBEDDED: &[&str] = &[
