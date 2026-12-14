@@ -105,7 +105,7 @@ fn run(root: &Path) -> Result<(), String> {
     let filtered = filtered_indices(menu_filter);
     menu.update(filtered.len(), None);
     let mut alert: Option<(String, Instant)> = None;
-    let mut safe_shutdown = SafeShutdown::new();
+    let safe_shutdown = SafeShutdown::new();
     let mut shutting_down = false;
 
     let frame = Duration::from_nanos(1_000_000_000 / u64::from(FPS.max(1)));

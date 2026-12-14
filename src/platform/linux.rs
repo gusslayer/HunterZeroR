@@ -308,7 +308,6 @@ const KEY_E: u16 = 18;
 const KEY_SELECT: u16 = 0x161; // KEY_SELECT on some kernels
 const BTN_A: u16 = 304; // BTN_SOUTH
 const BTN_B: u16 = 305; // BTN_EAST
-const BTN_C: u16 = 306;
 const BTN_NORTH: u16 = 307; // X on many pads
 const BTN_WEST: u16 = 308; // Y on many pads
 const BTN_SELECT: u16 = 314;

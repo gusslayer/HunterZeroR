@@ -27,8 +27,6 @@ pub struct SafeShutdown {
     /// Se pone en `true` cuando se detecta el flanco de bajada en GPIO 26.
     /// Se autoclimpia tras ser leído con `poll_triggered()`.
     triggered: Arc<AtomicBool>,
-    /// `true` si el módulo GPIO se inicializó correctamente.
-    available: AtomicBool,
 }
 
 impl SafeShutdown {
@@ -50,10 +48,7 @@ impl SafeShutdown {
                         "safe_shutdown",
                         "GPIO 26/27 inicializado (safe shutdown)",
                     );
-                    Self {
-                        triggered,
-                        available: AtomicBool::new(true),
-                    }
+                    Self { triggered }
                 }
                 Err(e) => {
                     logging::event(
@@ -61,10 +56,7 @@ impl SafeShutdown {
                         "safe_shutdown",
                         &format!("GPIO no disponible: {e} (apagado por hardware deshabilitado)"),
                     );
-                    Self {
-                        triggered,
-                        available: AtomicBool::new(false),
-                    }
+                    Self { triggered }
                 }
             }
         }
@@ -72,41 +64,62 @@ impl SafeShutdown {
         {
             Self {
                 triggered: Arc::new(AtomicBool::new(false)),
-                available: AtomicBool::new(false),
             }
         }
     }
 
     #[cfg(target_os = "linux")]
     fn init_gpio(triggered: Arc<AtomicBool>) -> Result<(), String> {
-        let req = Request::builder()
+        // GPIO 27: latch de alimentación en alto (mantiene encendida la carcasa).
+        let power_req = Request::builder()
             .on_chip("/dev/gpiochip0")
             .with_line(27)
             .as_output(Value::Active)
+            .request()
+            .map_err(|e| format!("No se pudo configurar GPIO 27 (latch): {e}"))?;
+
+        // GPIO 26: entrada del interruptor, pull-up + flanco de bajada.
+        let input_req = Request::builder()
+            .on_chip("/dev/gpiochip0")
             .with_line(26)
             .as_input()
             .with_bias(Bias::PullUp)
             .with_edge_detection(EdgeDetection::FallingEdge)
             .request()
-            .map_err(|e| format!("No se pudo solicitar GPIO 26/27: {e}"))?;
+            .map_err(|e| format!("No se pudo configurar GPIO 26 (switch): {e}"))?;
 
-        let triggered_clone = triggered.clone();
+        let triggered_clone = triggered;
         thread::Builder::new()
             .name("safe-shutdown".to_string())
             .spawn(move || {
+                // Mantener el latch vivo mientras exista el hilo.
+                let _power_req = power_req;
                 loop {
-                    match req.read_edge_event() {
+                    match input_req.read_edge_event() {
                         Ok(event) => {
                             if event.offset == 26 && event.kind == EdgeKind::Falling {
-                                // Debounce ~200 ms: confirmar que sigue en bajo.
+                                // Debounce: confirmar que sigue en bajo.
                                 thread::sleep(Duration::from_millis(200));
-                                if let Ok(Value::Inactive) = req.value(26) {
-                                    logging::event(
-                                        "INFO",
-                                        "safe_shutdown",
-                                        "Safe shutdown switch triggered on GPIO 26",
-                                    );
-                                    triggered_clone.store(true, Ordering::SeqCst);
+                                match input_req.value(26) {
+                                    Ok(Value::Inactive) | Ok(Value::Active) => {
+                                        // Retroflag GPi Case 2W: el flanco de bajada ya
+                                        // indica solicitud de apagado. Confirmamos por
+                                        // debounce pero no dependemos del valor leído.
+                                        logging::event(
+                                            "INFO",
+                                            "safe_shutdown",
+                                            "Safe shutdown switch triggered on GPIO 26",
+                                        );
+                                        triggered_clone.store(true, Ordering::SeqCst);
+                                    }
+                                    Err(_) => {
+                                        logging::event(
+                                            "INFO",
+                                            "safe_shutdown",
+                                            "Safe shutdown switch triggered on GPIO 26",
+                                        );
+                                        triggered_clone.store(true, Ordering::SeqCst);
+                                    }
                                 }
                             }
                         }
@@ -133,11 +146,6 @@ impl SafeShutdown {
         self.triggered
             .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
-    }
-
-    /// Devuelve `true` si el módulo GPIO está disponible.
-    pub fn is_available(&self) -> bool {
-        self.available.load(Ordering::SeqCst)
     }
 }
 

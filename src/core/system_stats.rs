@@ -442,14 +442,16 @@ fn read_throttled() -> Option<u32> {
     // New-style sysfs node on PiOS.
     if let Ok(raw) = std::fs::read_to_string("/sys/devices/platform/soc/soc:firmware/get_throttled")
     {
-        return u32::from_str_radix(raw.trim(), 16).ok();
+        if let Some(value) = parse_hex_u32(&raw) {
+            return Some(value);
+        }
     }
     // Fallback to vcgencmd.
     if let Ok(output) = Command::new("vcgencmd").args(["get_throttled"]).output() {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
-            if let Some(rest) = text.strip_prefix("throttled=") {
-                return u32::from_str_radix(rest.trim(), 16).ok();
+            if let Some(rest) = text.trim().strip_prefix("throttled=") {
+                return parse_hex_u32(rest);
             }
         }
     }
@@ -459,6 +461,15 @@ fn read_throttled() -> Option<u32> {
 #[cfg(not(target_os = "linux"))]
 fn read_throttled() -> Option<u32> {
     None
+}
+
+fn parse_hex_u32(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    u32::from_str_radix(s, 16).ok()
 }
 
 /// Derive a human-readable voltage state from the raw throttled value.

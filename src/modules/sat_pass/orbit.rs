@@ -33,18 +33,12 @@ pub struct HorizonCoords {
     pub az_deg: f64,
     /// Elevación en grados (-90° a +90°).
     pub el_deg: f64,
-    /// Distancia al satélite en kilómetros.
-    pub range_km: f64,
 }
 
 /// Resultado de la propagación en un instante dado.
 #[derive(Debug, Clone)]
 pub struct SatelliteState {
-    pub norad_id: u32,
-    pub name: String,
     pub coords: HorizonCoords,
-    /// ¿Está por encima del horizonte (EL > 0°)?
-    pub above_horizon: bool,
     /// ¿Está visible (EL > VISIBLE_ELEVATION_DEG)?
     pub visible: bool,
 }
@@ -52,8 +46,6 @@ pub struct SatelliteState {
 /// Un pase visible del satélite sobre el horizonte del observador.
 #[derive(Debug, Clone)]
 pub struct SatellitePass {
-    pub norad_id: u32,
-    pub name: String,
     /// Instante de AOS (Adquisition of Signal, cruce del horizonte ascendente).
     pub aos_unix: i64,
     /// Instante de LOS (Loss of Signal, cruce del horizonte descendente).
@@ -62,8 +54,6 @@ pub struct SatellitePass {
     pub max_el_deg: f64,
     /// Azimut en el punto de máxima elevación.
     pub max_el_az_deg: f64,
-    /// Duración del pase en segundos.
-    pub duration_sec: i64,
     /// Frecuencia de bajada típica (MHz).
     pub downlink_mhz: f64,
 }
@@ -97,11 +87,6 @@ impl Satellite {
         })
     }
 
-    /// Época del TLE como Unix timestamp (segundos).
-    pub fn tle_epoch_unix(&self) -> i64 {
-        self.epoch_unix
-    }
-
     /// Calcula la posición del satélite en el instante solicitado.
     /// `seconds_since_epoch` es segundos desde Unix epoch (UTC).
     pub fn state_at(
@@ -119,16 +104,9 @@ impl Satellite {
 
         let [x, y, z] = prediction.position;
         let coords = teme_to_topocentric(x, y, z, observer, seconds_since_epoch);
-        let above_horizon = coords.el_deg > 0.0;
         let visible = coords.el_deg > VISIBLE_ELEVATION_DEG;
 
-        Ok(SatelliteState {
-            norad_id: self.tle.norad_id,
-            name: self.tle.name.clone(),
-            coords,
-            above_horizon,
-            visible,
-        })
+        Ok(SatelliteState { coords, visible })
     }
 
     /// Busca el próximo pase visible (`EL > 15°`) comenzando en `start_unix`.
@@ -170,13 +148,10 @@ impl Satellite {
                 let aos_unix = (start_unix as f64 + pass_start).round() as i64;
                 let los_unix = (start_unix as f64 + t).round() as i64;
                 return Ok(Some(SatellitePass {
-                    norad_id: self.tle.norad_id as u32,
-                    name: self.tle.name.clone(),
                     aos_unix,
                     los_unix,
                     max_el_deg: max_el,
                     max_el_az_deg: max_el_az,
-                    duration_sec: los_unix - aos_unix,
                     downlink_mhz: downlink_for_name(&self.tle.name),
                 }));
             }
@@ -187,13 +162,10 @@ impl Satellite {
             let aos_unix = (start_unix as f64 + pass_start).round() as i64;
             let los_unix = (start_unix as f64 + max_search_sec).round() as i64;
             return Ok(Some(SatellitePass {
-                norad_id: self.tle.norad_id as u32,
-                name: self.tle.name.clone(),
                 aos_unix,
                 los_unix,
                 max_el_deg: max_el,
                 max_el_az_deg: max_el_az,
-                duration_sec: los_unix - aos_unix,
                 downlink_mhz: downlink_for_name(&self.tle.name),
             }));
         }
@@ -274,7 +246,6 @@ fn teme_to_topocentric(
     HorizonCoords {
         az_deg: az_rad.to_degrees(),
         el_deg: el_rad.to_degrees(),
-        range_km: range_m / 1000.0,
     }
 }
 
@@ -318,7 +289,6 @@ mod tests {
         let coords = HorizonCoords {
             az_deg: 45.0,
             el_deg: 30.0,
-            range_km: 500.0,
         };
         assert!((coords.az_deg - 45.0).abs() < 0.001);
         assert!((coords.el_deg - 30.0).abs() < 0.001);
