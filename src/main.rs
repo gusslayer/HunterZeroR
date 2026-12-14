@@ -122,7 +122,7 @@ fn run(root: &Path) -> Result<(), String> {
         if !shutting_down && safe_shutdown.poll_triggered() {
             shutting_down = true;
             crate::core::logging::event("WARN", "app", "Safe shutdown activado por GPIO 26");
-            *alert = Some((
+            alert = Some((
                 "APAGADO SEGURO... PULSE B PARA CANCELAR".to_string(),
                 Instant::now(),
             ));
@@ -142,7 +142,7 @@ fn run(root: &Path) -> Result<(), String> {
                 match action {
                     Action::Back => {
                         shutting_down = false;
-                        *alert = None;
+                        alert = None;
                     }
                     Action::Open | Action::Start => {
                         let _ = crate::core::logging::event(

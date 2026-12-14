@@ -159,8 +159,9 @@ impl SatPassScreen {
         self.last_pass_computed_at = now;
 
         let start_unix = Self::now_unix();
+        let observer = self.observer;
         if let Some(sat) = self.selected_satellite() {
-            match sat.next_pass(&self.observer, start_unix) {
+            match sat.next_pass(&observer, start_unix) {
                 Ok(pass) => self.last_pass = pass,
                 Err(e) => {
                     logging::event("WARN", "sat_pass", &format!("Cálculo de pase: {e}"));
@@ -201,7 +202,7 @@ impl SatPassScreen {
                     self.satellites = Self::build_satellites(tles);
                 }
                 Err(e) => {
-                    self.sync_error = Some(e);
+                    self.sync_error = Some(e.clone());
                     logging::event("WARN", "sat_pass", &format!("Re-sync TLE: {e}"));
                     return;
                 }
@@ -384,7 +385,7 @@ impl ToolScreen for SatPassScreen {
             if let Some(ref err) = self.sync_error {
                 canvas.draw_text_clipped(err, 16, 80, 288, ERROR_COLOR, 1);
             }
-            canvas.draw_text_clipped("B: cancelar", 16, 194, MUTED_COLOR, 1);
+            canvas.draw_text_clipped("B: cancelar", 16, 194, 288, MUTED_COLOR, 1);
             return;
         }
 
@@ -434,10 +435,11 @@ impl SatPassScreen {
             "Up/Down: elegir  A/START: ver cielo",
             16,
             194,
+            288,
             MUTED_COLOR,
             1,
         );
-        canvas.draw_text_clipped("START: sincronizar TLEs", 16, 210, MUTED_COLOR, 1);
+        canvas.draw_text_clipped("START: sincronizar TLEs", 16, 210, 288, MUTED_COLOR, 1);
     }
 
     fn draw_skyplot(&mut self, canvas: &mut Canvas) {
@@ -578,7 +580,6 @@ impl SatPassScreen {
                 );
             }
         }
-        y += 14;
 
         canvas.draw_text_clipped(
             "Up/Dn: sat  Lft/Rgt: tiempo  A: AOS",
