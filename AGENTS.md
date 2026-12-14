@@ -60,5 +60,6 @@ cargo test
 ```
 
 - Prohibido `unwrap()`, `expect()`, `panic!`, `todo!`, `unimplemented!` en código de producción; preferir `Result/Option`, `?`, `let ... else`, `unwrap_or*` seguro.
+- Código limpio en cada cambio: 0 warnings de compilación (`dead_code`, `unused_mut`, `unused_imports`, etc.). Eliminar o usar el código; no silenciar con `#[allow(...)]` salvo justificación explícita e inevitable.
 - Sin `unsafe` fuera de `src/platform`/`src/gfx` y con `// SAFETY:`. Sin `static mut`.
 - No afirmar "0 errores" sin salida real de los gates en un entorno con toolchain funcional.

@@ -56,8 +56,6 @@ pub struct SatellitePass {
     pub los_unix: i64,
     /// Elevación máxima durante el pase.
     pub max_el_deg: f64,
-    /// Azimut en el punto de máxima elevación.
-    pub max_el_az_deg: f64,
     /// Frecuencia de bajada típica (MHz).
     pub downlink_mhz: f64,
 }
@@ -133,7 +131,6 @@ impl Satellite {
         let mut in_pass = false;
         let mut pass_start = 0.0;
         let mut max_el = -90.0_f64;
-        let mut max_el_az = 0.0_f64;
 
         while t < max_search_sec {
             let now_unix = (start_unix as f64 + t) as i64;
@@ -147,11 +144,9 @@ impl Satellite {
                 in_pass = true;
                 pass_start = t;
                 max_el = state.coords.el_deg;
-                max_el_az = state.coords.az_deg;
             } else if state.visible && in_pass {
                 if state.coords.el_deg > max_el {
                     max_el = state.coords.el_deg;
-                    max_el_az = state.coords.az_deg;
                 }
             } else if !state.visible && in_pass {
                 // Fin del pase.
@@ -161,7 +156,6 @@ impl Satellite {
                     aos_unix,
                     los_unix,
                     max_el_deg: max_el,
-                    max_el_az_deg: max_el_az,
                     downlink_mhz: downlink_for_name(&self.tle.name),
                 }));
             }
@@ -175,7 +169,6 @@ impl Satellite {
                 aos_unix,
                 los_unix,
                 max_el_deg: max_el,
-                max_el_az_deg: max_el_az,
                 downlink_mhz: downlink_for_name(&self.tle.name),
             }));
         }

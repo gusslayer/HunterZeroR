@@ -12,7 +12,6 @@ pub struct Tle {
     pub name: String,
     pub line1: String,
     pub line2: String,
-    pub norad_id: u32,
 }
 
 impl Tle {
@@ -27,7 +26,7 @@ impl Tle {
         let norad_part = line1
             .get(2..7)
             .ok_or_else(|| "Línea 1 demasiado corta".to_string())?;
-        let norad_id: u32 = norad_part
+        let _norad_id: u32 = norad_part
             .trim()
             .parse()
             .map_err(|_| "NORAD ID inválido".to_string())?;
@@ -35,7 +34,6 @@ impl Tle {
             name: name.trim().to_string(),
             line1: line1.to_string(),
             line2: line2.to_string(),
-            norad_id,
         })
     }
 
@@ -202,7 +200,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tle.name, "ISS (ZARYA)");
-        assert_eq!(tle.norad_id, 25544);
         assert_eq!(
             tle.line1,
             "1 25544U 98067A   24200.00000000  .00012345  00000+0  34567-3 0  9994"
@@ -221,6 +218,5 @@ mod tests {
         assert!(!tles.is_empty());
         assert!(tles.iter().any(|t| t.name == "ISS (ZARYA)"));
         assert!(tles.iter().any(|t| t.name == "NOAA 19"));
-        assert!(tles.iter().all(|t| t.norad_id > 0));
     }
 }
