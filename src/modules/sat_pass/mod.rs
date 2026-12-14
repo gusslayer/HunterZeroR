@@ -4,10 +4,13 @@
 //! satélite seleccionado, telemetría del pase (AOS/LOS, elevación máxima,
 //! frecuencia de bajada) y sincronización opcional de TLEs desde CelesTrak.
 
+use std::fs;
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
 
 use crate::core::input::Action;
 use crate::core::logging;
@@ -46,6 +49,15 @@ static HELP: &[HelpSection] = &[
     },
 ];
 
+#[derive(Deserialize)]
+struct MapFile {
+    polylines: Vec<Vec<[f64; 2]>>,
+}
+
+struct MapLine {
+    points: Vec<[f64; 2]>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Menu,
@@ -75,14 +87,14 @@ pub struct SatPassScreen {
     rx: Option<mpsc::Receiver<TleSyncMsg>>,
     syncing: bool,
     sync_error: Option<String>,
+    map_lines: Vec<MapLine>,
 }
 
 impl SatPassScreen {
-    pub fn new() -> Self {
+    pub fn new(root: &Path) -> Self {
         let observer = Observer::default();
         let satellites = Self::load_satellites();
-
-        Self {
+        let mut screen = Self {
             phase: Phase::Menu,
             satellites,
             selected: 0,
@@ -95,6 +107,27 @@ impl SatPassScreen {
             rx: None,
             syncing: false,
             sync_error: None,
+            map_lines: Vec::new(),
+        };
+        screen.load_map(root);
+        screen
+    }
+
+    fn load_map(&mut self, root: &Path) {
+        for file in ["world.json", "rio_paraguay.json"] {
+            let path = root.join("assets").join("map").join(file);
+            let Ok(data) = fs::read_to_string(path) else {
+                continue;
+            };
+            let Ok(map) = serde_json::from_str::<MapFile>(&data) else {
+                continue;
+            };
+            self.map_lines.extend(
+                map.polylines
+                    .into_iter()
+                    .filter(|line| line.len() >= 2)
+                    .map(|points| MapLine { points }),
+            );
         }
     }
 
@@ -212,12 +245,6 @@ impl SatPassScreen {
                 self.sync_error = Some(e);
             }
         }
-    }
-}
-
-impl Default for SatPassScreen {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -423,41 +450,68 @@ impl ToolScreen for SatPassScreen {
 
 impl SatPassScreen {
     fn draw_menu(&self, canvas: &mut Canvas) {
-        canvas.draw_text_clipped("SATÉLITES DISPONIBLES", 16, 40, 288, ACCENT_COLOR, 1);
-        let mut y = 60;
-        for (i, sat) in self.satellites.iter().enumerate() {
+        canvas.draw_text_clipped("SATELITES", 8, CONTENT_TOP + 2, 304, ACCENT_COLOR, 1);
+        let list_top = CONTENT_TOP + 16;
+        let line_h = 14i32;
+        let footer_y = CONTENT_BOTTOM - 26;
+        let max_lines = ((footer_y - list_top) / line_h).max(1) as usize;
+        let total = self.satellites.len();
+        let start = if total <= max_lines {
+            0
+        } else {
+            let half = max_lines / 2;
+            let mut s = self.selected.saturating_sub(half);
+            if s + max_lines > total {
+                s = total.saturating_sub(max_lines);
+            }
+            s
+        };
+
+        let mut y = list_top;
+        for (i, sat) in self
+            .satellites
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(max_lines)
+        {
             let selected = i == self.selected;
             let color = if selected { ACCENT_COLOR } else { TEXT_COLOR };
-            let prefix = if selected { "> " } else { "  " };
-            let line = format!("{}{}", prefix, sat.tle.name);
-            canvas.draw_text_clipped(&line, 16, y, 288, color, 1);
-            y += 18;
+            let prefix = if selected { ">" } else { " " };
+            let line = format!("{prefix} {}", sat.tle.name);
+            canvas.draw_text_clipped(&line, 8, y, 304, color, 1);
+            y += line_h;
+        }
+
+        if total > max_lines {
+            let info = format!("{}/{}", self.selected + 1, total);
+            canvas.draw_text_clipped(&info, 260, CONTENT_TOP + 2, 56, MUTED_COLOR, 1);
         }
         if let Some(ref err) = self.sync_error {
-            canvas.draw_text_clipped(err, 16, 176, 288, ERROR_COLOR, 1);
+            canvas.draw_text_clipped(err, 8, footer_y - 12, 304, ERROR_COLOR, 1);
         }
-        canvas.draw_text_clipped("Up/Down: elegir  A: ver mapa", 16, 194, 288, MUTED_COLOR, 1);
+        canvas.draw_text_clipped("Up/Dn elegir  A ver mapa", 8, footer_y, 304, MUTED_COLOR, 1);
         canvas.draw_text_clipped(
-            "START: sincronizar TLEs  B: salir",
-            16,
-            210,
-            288,
+            "START sync TLE  B salir",
+            8,
+            footer_y + 12,
+            304,
             MUTED_COLOR,
             1,
         );
     }
 
     fn draw_world_map(&mut self, canvas: &mut Canvas) {
-        let map_x = 4i32;
-        let map_y = CONTENT_TOP + 2;
-        let map_w = 312i32;
-        let map_h = 132i32;
+        let map_x = 2i32;
+        let map_y = CONTENT_TOP + 1;
+        let map_w = 316i32;
+        let map_h = (CONTENT_BOTTOM - CONTENT_TOP - 46).clamp(80, 140);
 
         // Fondo y marco del mapa.
         canvas.fill_rect(map_x, map_y, map_w, map_h, BG_COLOR);
         canvas.stroke_rect(map_x, map_y, map_w, map_h, GRID_COLOR);
 
-        // Grilla (ecuador, trópicos, meridianos).
+        // Grilla.
         for lat in [-60, -30, 0, 30, 60] {
             let (_x, y) = project_latlon(lat as f64, 0.0, map_x, map_y, map_w, map_h);
             canvas.line(map_x, y, map_x + map_w - 1, y, GRID_COLOR);
@@ -465,6 +519,26 @@ impl SatPassScreen {
         for lon in [-120, -60, 0, 60, 120] {
             let (x, _y) = project_latlon(0.0, lon as f64, map_x, map_y, map_w, map_h);
             canvas.line(x, map_y, x, map_y + map_h - 1, GRID_COLOR);
+        }
+
+        // Costa/continentes (mapa mundial estilo radar).
+        let map_color = Color::new(70, 130, 170);
+        for line in &self.map_lines {
+            if line.points.len() < 2 {
+                continue;
+            }
+            let mut prev: Option<(f64, i32, i32)> = None;
+            for pt in &line.points {
+                let lat = pt[0];
+                let lon = pt[1];
+                let (x, y) = project_latlon(lat, lon, map_x, map_y, map_w, map_h);
+                if let Some((plon, px, py)) = prev {
+                    if (lon - plon).abs() <= 180.0 {
+                        canvas.line(px, py, x, y, map_color);
+                    }
+                }
+                prev = Some((lon, x, y));
+            }
         }
 
         // Posición del observador.
@@ -612,10 +686,11 @@ impl SatPassScreen {
             }
         }
 
+        let hint_y = (CONTENT_BOTTOM - 10).min(map_y + map_h + 38);
         canvas.draw_text_clipped(
-            "Up/Dn sat  Lf/Rg tiempo  A AOS  START sync  B menu",
+            "Up/Dn sat Lf/Rg tiempo A AOS START sync B menu",
             4,
-            208,
+            hint_y,
             312,
             MUTED_COLOR,
             1,
